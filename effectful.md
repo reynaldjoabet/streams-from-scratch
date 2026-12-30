@@ -51,6 +51,44 @@ There are two different operations named `flatMap` here. One sequences
 actions inside `F`. The other builds a node in the pull program. Stream
 `flatMap` adds a third use, replacing each emitted element with a stream.
 
+## Watch uncons inspect a read
+
+Run `sbt 'runMain TraceExample'`. In the second example, a read returns 7.
+The source emits that number. The consumer inspects the first output and
+multiplies it by ten. Watch where the effect starts in this excerpt.
+
+```text
+      Step Eval(<action>)
+Run IO
+      Action returned 7
+    Resume with 7 → Output(7)
+    Step Output(7)
+  Uncons returns Right((7, Result(()))) as a result
+Resume with Right((7, Result(()))) → Output(70)
+Step Output(70)
+Right((70, Result(()))) → accumulator 70
+```
+
+* **Before execution**, the interpreter can inspect `Eval` while assembling
+  an IO program. The line `Step Eval(<action>)` means it found a suspended
+  action. The counter is still zero.
+* **During execution**, the action returns 7. The first continuation turns
+  that result into an output. The indented `Output(7)` belongs to the source.
+* **At the boundary**, `Uncons` packages the observation as a result.
+  The second continuation receives both 7 and the tail. It discards the
+  tail and emits 70. The outer fold therefore adds 70 exactly once.
+
+Try replacing `Pull.Output(head * 10)` with `Pull.Output(head)` and updating
+the expected sum. Which lines change? The read and first continuation
+should be identical. The example checks that each runs once in both the
+silent and traced executions.
+
+The trace is a diagnostic side effect. `PullTrace.console` writes to
+standard output. `PullTrace(line => ...)` sends each line to your own
+callback. Choose small inputs with simple values, since displaying an
+output or accumulator can call its string representation. The renderer
+limits nesting and hides action and continuation internals.
+
 ## Predict the reads
 
 ```scala

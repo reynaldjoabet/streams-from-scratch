@@ -2,6 +2,8 @@ package simple
 
 import iomonad.{IO, Monad}
 import monoids.Monoid
+import tracing.PullTrace
+import tracing.PullTrace.show
 
 object SimplePulls:
 
@@ -11,20 +13,40 @@ object SimplePulls:
     case FlatMap[X, +O, +R](source: Pull[O, X], f: X => Pull[O, R]) extends Pull[O, R]
 
     // Keep pending work on the tail so each step exposes at most one output.
-    def step: Either[R, (O, Pull[O, R])] = this match
-      case Result(r) => Left(r)
-      case Output(o) => Right(o, Pull.done)
-      case FlatMap(source, f) => source match
-        case FlatMap(s2, g) => s2.flatMap(x => g(x).flatMap(f)).step
-        case other => other.step match
-          case Left(r) => f(r).step
-          case Right((hd, tl)) => Right((hd, tl.flatMap(f)))
+    def step: Either[R, (O, Pull[O, R])] = stepWith(PullTrace.silent)
+
+    def stepWith(trace: PullTrace): Either[R, (O, Pull[O, R])] =
+      trace.log(s"Step ${show(this)}")
+      this match
+        case Result(r) => Left(r)
+        case Output(o) => Right((o, Pull.done))
+        case FlatMap(source, f) => source match
+          case FlatMap(s2, g) =>
+            val next = s2.flatMap(x => g(x).flatMap(f))
+            trace.log(s"Reassociate → ${show(next)}")
+            next.stepWith(trace)
+          case other => other.stepWith(trace.nested) match
+            case Left(r) =>
+              val next = f(r)
+              trace.log(s"Resume with ${show(r)} → ${show(next)}")
+              next.stepWith(trace)
+            case Right((hd, tl)) =>
+              trace.log("Keep the continuation on the tail")
+              Right((hd, tl.flatMap(f)))
+
+    final def fold[A](init: A)(f: (A, O) => A): (R, A) =
+      foldWith(PullTrace.silent)(init)(f)
 
     @annotation.tailrec
-    final def fold[A](init: A)(f: (A, O) => A): (R, A) = 
-      step match
-        case Left(r) => (r, init)
-        case Right((hd, tl)) => tl.fold(f(init, hd))(f)
+    final def foldWith[A](trace: PullTrace)(init: A)(f: (A, O) => A): (R, A) =
+      stepWith(trace) match
+        case Left(r) =>
+          trace.log(s"Left(${show(r)}) → finish with ${show((r, init))}")
+          (r, init)
+        case Right((hd, tl)) =>
+          val acc = f(init, hd)
+          trace.log(s"Right(${show((hd, tl))}) → accumulator ${show(acc)}")
+          tl.foldWith(trace)(acc)(f)
 
     def toList: List[O] =
       fold(List.newBuilder[O])((bldr, o) => bldr += o)(1).result()

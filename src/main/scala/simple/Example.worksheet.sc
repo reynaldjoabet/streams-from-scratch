@@ -2,6 +2,13 @@ import simple.SimplePulls.{Pull, Stream}
 
 // A pull emits integers and finishes with a separate string.
 val numbers = Pull.Output(2) >> Pull.Output(4) >> Pull.Result("done")
+// Pause after one output. The remaining 4 is still behind a continuation.
+import tracing.PullTrace
+val observation = numbers.stepWith(PullTrace.console)
+assert(observation.exists { case (head, tail) =>
+  head == 2 && tail.fold(0)(_ + _) == ("done", 4)
+})
+assert(numbers.foldWith(PullTrace.console)(0)(_ + _) == ("done", 6))
 assert(numbers.fold(0)(_ + _) == ("done", 6))
 assert(numbers.map(_.length).fold(0)(_ + _) == (4, 6))
 assert(numbers.mapOutput(_ * 2).toList == List(4, 8))

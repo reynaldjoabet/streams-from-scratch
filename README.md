@@ -38,6 +38,27 @@ Celsius sum = 100.0 (open, close)
    32°F and 212°F to 0°C and 100°C, then stops before 50°F. The final
    assertion checks both the sum and the cleanup events.
 
+## Watch the interpreter work
+
+Run a smaller example with the intermediate case classes visible.
+
+```sh
+sbt 'runMain TraceExample'
+```
+
+[TraceExample.scala](src/main/scala/TraceExample.scala) first adds two outputs
+and then inspects a single IO read. Before running it, predict which value
+reaches the second accumulator, 7 or 70. Follow the indented source steps
+to see where that decision happens.
+
+Start with [the pure trace](simple.md#read-the-trace), then follow
+[the effectful trace](effectful.md#watch-uncons-inspect-a-read).
+Ordinary runs stay quiet. To trace your own pull, use
+`pull.stepWith(PullTrace.console)` for one observation or
+`pull.foldWith(PullTrace.console)(0)(_ + _)` for a sum of finite numeric
+outputs. Import `tracing.PullTrace` first. For a stream, call `toPull`
+to reach these methods. Tracing is available in the simple and effectful stages.
+
 ## Read the code in four passes
 
 Each stage defines its own `Pull` and `Stream`. Keep imports from different

@@ -45,6 +45,46 @@ and accumulator on `Left`. `toList` uses a list builder as its accumulator
 and discards the final result. A sum can keep a single number in memory.
 Collecting a list retains every output.
 
+## Read the trace
+
+Run `sbt 'runMain TraceExample'` and look at the first six lines after
+the heading. The input is the same `numbers` pull as above.
+
+```text
+Step FlatMap(FlatMap(Output(2), <continue>), <continue>)
+Reassociate → FlatMap(Output(2), <continue>)
+Step FlatMap(Output(2), <continue>)
+  Step Output(2)
+Keep the continuation on the tail
+Right((2, FlatMap(Result(()), <continue>))) → accumulator 2
+```
+
+Each `Step` names the node being inspected. Indentation marks a request
+to step a source. Read the last line as the answer to the outermost request.
+Only one number has reached the sum.
+
+**Where did the second FlatMap go?** Each `<continue>` stands for a stored
+function. Initially there are two, one to emit 4 and one to finish with
+`"done"`. Reassociation combines them into one function that will construct
+the remaining work when called. The trace can show a function's position
+without calling it to find out what it will return.
+
+**Why is there a Result in the tail?** The first `Output` has finished
+its own job. Its result is `()`. The enclosing `FlatMap` still has work
+to do. The next request steps `Result(())`, passes `()` to the saved
+function, and reveals `FlatMap(Output(4), <continue>)`. Only after the
+second output does the last continuation return `Result("done")`.
+
+Try the first observation in isolation in the worksheet. Change the
+grouping to `Pull.Output(2) >> (Pull.Output(4) >> Pull.Result("done"))`.
+The initial reassociation disappears. The outputs and sum stay the same.
+
+`stepWith` returns the observation to the caller. `foldWith` also logs
+each observation and the updated accumulator. In this simple version
+`uncons` embeds an ordinary `step` inside a delayed result. For a trace
+that follows the inner request explicitly, continue to the
+[effectful version](effectful.md#watch-uncons-inspect-a-read).
+
 ## Which value does flatMap receive?
 
 | Operation on `numbers` | What the function receives | What changes |

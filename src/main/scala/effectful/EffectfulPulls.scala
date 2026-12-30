@@ -2,6 +2,8 @@ package effectful
 
 import iomonad.{Monad}
 import monoids.Monoid
+import tracing.PullTrace
+import tracing.PullTrace.show
 import iomonad.IO
 import scala.compiletime._
 object EffectfulPulls:
@@ -20,24 +22,52 @@ object EffectfulPulls:
     def step[F2[x] >: F[x], O2 >: O, R2 >: R](
       using F: Monad[F2]
     ): F2[Either[R2, (O2, Pull[F2, O2, R2])]] =
+      stepWith[F2, O2, R2](PullTrace.silent)
+
+    def stepWith[F2[x] >: F[x], O2 >: O, R2 >: R](trace: PullTrace)(
+      using F: Monad[F2]
+    ): F2[Either[R2, (O2, Pull[F2, O2, R2])]] =
+      trace.log(s"Step ${show(this)}")
       this match
         case Result(r) => F.unit(Left(r))
         case Output(o) => F.unit(Right(o, Pull.done))
-        case Eval(action) => action.map(Left(_))
+        case Eval(action) => action.map: r =>
+          trace.log(s"Action returned ${show(r)}")
+          Left(r)
         case Uncons(source) =>
-          source.step.map(s => Left(s.asInstanceOf[R2]))
+          source.stepWith(trace.nested).map: s =>
+            trace.log(s"Uncons returns ${show(s)} as a result")
+            Left(s.asInstanceOf[R2])
         case FlatMap(source, f) => source match
-          case FlatMap(s2, g) => s2.flatMap(x => g(x).flatMap(f)).step
-          case other => other.step.flatMap:
-            case Left(r) => f(r).step
-            case Right((hd, tl)) => F.unit(Right((hd, tl.flatMap(f))))
+          case FlatMap(s2, g) =>
+            val next = s2.flatMap(x => g(x).flatMap(f))
+            trace.log(s"Reassociate → ${show(next)}")
+            next.stepWith(trace)
+          case other => other.stepWith(trace.nested).flatMap:
+            case Left(r) =>
+              val next = f(r)
+              trace.log(s"Resume with ${show(r)} → ${show(next)}")
+              next.stepWith(trace)
+            case Right((hd, tl)) =>
+              trace.log("Keep the continuation on the tail")
+              F.unit(Right((hd, tl.flatMap(f))))
 
     def fold[F2[x] >: F[x], R2 >: R, A](init: A)(f: (A, O) => A)(
       using F: Monad[F2]
-    ): F2[(R2, A)] = 
-      step.flatMap:
-        case Left(r) => F.unit((r, init))
-        case Right((hd, tl)) => tl.fold(f(init, hd))(f)
+    ): F2[(R2, A)] =
+      foldWith[F2, R2, A](PullTrace.silent)(init)(f)
+
+    def foldWith[F2[x] >: F[x], R2 >: R, A](trace: PullTrace)(init: A)(f: (A, O) => A)(
+      using F: Monad[F2]
+    ): F2[(R2, A)] =
+      stepWith(trace).flatMap:
+        case Left(r) =>
+          trace.log(s"Left(${show(r)}) → finish with ${show((r, init))}")
+          F.unit((r, init))
+        case Right((hd, tl)) =>
+          val acc = f(init, hd)
+          trace.log(s"Right(${show((hd, tl))}) → accumulator ${show(acc)}")
+          tl.foldWith(trace)(acc)(f)
 
     def toList[F2[x] >: F[x]: Monad, O2 >: O]: F2[List[O2]] =
       fold(List.newBuilder[O])((builder, o) => builder += o).map(_(1).result())
