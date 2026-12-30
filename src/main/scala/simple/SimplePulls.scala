@@ -10,26 +10,15 @@ object SimplePulls:
     case Output[+O](value: O) extends Pull[O, Unit]
     case FlatMap[X, +O, +R](source: Pull[O, X], f: X => Pull[O, R]) extends Pull[O, R]
 
-    //FlatMap(FlatMap(Output(1),g),f)
-    //FlatMap(source,f),source=Output(1)
-    //FlatMap(source,f),source=FlatMap(Output(1),g),s2=Output(1)
-    //if s2 is another FlatMap?
- //FlatMap(Output(1),repl.MdocSession$MdocApp$$Lambda$11673/0x0)
- // everything else is f  _ => Pull.Output(2).flatMap(_ => Pull.done)//rest of computation
+    // Keep pending work on the tail so each step exposes at most one output.
     def step: Either[R, (O, Pull[O, R])] = this match
-      case Result(r) => println(s"final result ${r}");Left(r)
+      case Result(r) => Left(r)
       case Output(o) => Right(o, Pull.done)
-      case FlatMap(source, f) => 
-        println(s"First FlatMap ${this}");source match
-          case FlatMap(s2, g) => println(s"second FlatMap ${source}");
-           val y=s2.flatMap(x => g(x).flatMap(y => f(y)))
-           println(s"Right nested flatMap ${y}");y.step
-          case other => other.step match
-            case Left(r) => 
-              println(s"Nested flatMap Left result ${r}")
-              println(other)
-              f(r).step
-            case Right((hd, tl)) => Right((hd, tl.flatMap(f)))
+      case FlatMap(source, f) => source match
+        case FlatMap(s2, g) => s2.flatMap(x => g(x).flatMap(f)).step
+        case other => other.step match
+          case Left(r) => f(r).step
+          case Right((hd, tl)) => Right((hd, tl.flatMap(f)))
 
     @annotation.tailrec
     final def fold[A](init: A)(f: (A, O) => A): (R, A) = 
@@ -38,7 +27,7 @@ object SimplePulls:
         case Right((hd, tl)) => tl.fold(f(init, hd))(f)
 
     def toList: List[O] =
-      fold(List.newBuilder[O])((bldr, o) => bldr += o)(1).result
+      fold(List.newBuilder[O])((bldr, o) => bldr += o)(1).result()
 
     def flatMap[O2 >: O, R2](f: R => Pull[O2, R2]): Pull[O2, R2] =
       FlatMap(this, f)
@@ -292,7 +281,7 @@ object SimplePullExamples:
     p: Pipe[String, A],
   )(using m: Monoid[A]): IO[A] = IO:
     val source = scala.io.Source.fromFile(file)
-    try fromIterator(source.getLines).pipe(p).fold(m.empty)(m.combine)
+    try fromIterator(source.getLines()).pipe(p).fold(m.empty)(m.combine)
     finally source.close()
 
   def checkFileForGt40K(file: java.io.File): IO[Boolean] =
@@ -330,7 +319,7 @@ object SimplePullExamples:
     try
       val writer = Files.newBufferedWriter(Paths.get(outputFile))
       try
-        fromIterator(source.getLines)
+        fromIterator(source.getLines())
           .pipe(conversion)
           .fold(()): (_, a) =>
             writer.write(a.toString)

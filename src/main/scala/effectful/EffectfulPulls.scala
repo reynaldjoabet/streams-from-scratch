@@ -16,41 +16,31 @@ object EffectfulPulls:
       source: Pull[F, O, X], f: X => Pull[F, O, R]) extends Pull[F, O, R]
     case Uncons[+F[_], +O, +R](source: Pull[F, O, R])
       extends Pull[F, Nothing, Either[R, (O, Pull[F, O, R])]]
-//Pull.FlatMap(Pull.FlatMap(Pull.Output(1),(_)=>Pull.Output(2)),(_)=>Pull.done).toStream.toList
-//res7: Pull[Nothing, Int, Option[Unit]] = FlatMap(Uncons(FlatMap(FlatMap(Output(1),repl.MdocSession$MdocApp$$Lambda$19950/0x00000006037c0000@331d1236),repl.MdocSession$MdocApp$$Lambda$19951/0x00000006037c03d0@4eb1a0fd)),effectful.EffectfulPulls$Pull$$Lambda$19679/0x00000006037b4f48@30b09579)
 
     def step[F2[x] >: F[x], O2 >: O, R2 >: R](
       using F: Monad[F2]
     ): F2[Either[R2, (O2, Pull[F2, O2, R2])]] =
       this match
-        case Result(r) => println(s"Final Result ${r}");F.unit(Left(r))
-        case Output(o) => println(s"Output ${o}");F.unit(Right(o, Pull.done))
+        case Result(r) => F.unit(Left(r))
+        case Output(o) => F.unit(Right(o, Pull.done))
         case Eval(action) => action.map(Left(_))
         case Uncons(source) =>
-          println(s"Uncons ${source}");source.step.map{s => println(s"hello inside uncons ${s} and ${s.asInstanceOf[R2]}");Left(s.asInstanceOf[R2])}
-        case FlatMap(source, f) => 
-          source match
-            case FlatMap(s2, g) =>
-             println(s"Nested FlatMap ${source}");
-             val y=s2.flatMap{x => val c=g(x).flatMap(y => f(y)); println(s"This is f ${c}");c}// the println is only executed when the function to flatMap is called 
-             
-             y.step
-            case other => other.step.flatMap:
-              case Left(r) => println(s"other result ${r} and f is ${f} and it is ${f(r)}");f(r).step
-              case Right((hd, tl)) => println(s"Output value ${hd} and and tail ${tl}");F.unit(Right((hd, tl.flatMap(f))))
+          source.step.map(s => Left(s.asInstanceOf[R2]))
+        case FlatMap(source, f) => source match
+          case FlatMap(s2, g) => s2.flatMap(x => g(x).flatMap(f)).step
+          case other => other.step.flatMap:
+            case Left(r) => f(r).step
+            case Right((hd, tl)) => F.unit(Right((hd, tl.flatMap(f))))
 
     def fold[F2[x] >: F[x], R2 >: R, A](init: A)(f: (A, O) => A)(
       using F: Monad[F2]
     ): F2[(R2, A)] = 
-      //flatMap on F[_]
       step.flatMap:
-        case Left(r) => println(s"final result in fold is ${r} and value is ${init}");F.unit((r, init))
-        case Right((hd, tl)) => println(s"Monadic flatMap value ${hd} and tail ${tl}");tl.fold(f(init, hd))(f)
+        case Left(r) => F.unit((r, init))
+        case Right((hd, tl)) => tl.fold(f(init, hd))(f)
 
     def toList[F2[x] >: F[x]: Monad, O2 >: O]: F2[List[O2]] =
-      fold(List.newBuilder[O]){(bldr, o) => println(s"end of stream value ${o} and ${bldr.result()}");{bldr += o}}
-      .map{x=>println(s"dude ${x}");x(1).result}
-      //only happens after all the folding is complete
+      fold(List.newBuilder[O])((builder, o) => builder += o).map(_(1).result())
 
     def flatMap[F2[x] >: F[x], O2 >: O, R2](f: R => Pull[F2, O2, R2]): Pull[F2, O2, R2] =
       FlatMap(this, f)
@@ -89,7 +79,7 @@ object EffectfulPulls:
 
     def mapOutput[O2](f: O => O2): Pull[F, O2, R] =
       uncons.flatMap:
-        case Left(r) => println("mapping");Result(r)
+        case Left(r) => Result(r)
         case Right((hd, tl)) => Output(f(hd)) >> tl.mapOutput(f)
 
     def filter(p: O => Boolean): Pull[F, O, R] =
@@ -244,13 +234,6 @@ object EffectfulPulls:
 
       def toList: List[O] =
         self.toList(using Monad.tailrecMonad).result
-
-    // given streamGivenInstance[F[_]]: Monad[[x] =>> Stream[F, x]] with
-    //   def unit[A](a: => A): Stream[F, A] = 
-    //     println("stream unit");Pull.Output(a)
-    //   extension [A](sa: Stream[F, A])
-    //     def flatMap[B](f: A => Stream[F, B]): Stream[F, B] =
-    //       sa.flatMapOutput(f)
 
   type Pipe[F[_], -I, +O] = Stream[F, I] => Stream[F, O]
 

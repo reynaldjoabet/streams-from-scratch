@@ -1,50 +1,73 @@
-# StreamingIO
-Instead of using concurrency to allow multiple users to use the same computer at the same time,it was used to allow a single user  running multiple programs at the same time
+# Streams from Scratch
 
-Inside the CPU, there are special registers like the instruction register and the address register
+How many reads does it take to get two even numbers? From a source that starts
+at 1 and counts up, the answer is four. The consumer asks for two outputs,
+the filter skips 1 and 3, and the producer can stop after 4. This project
+builds the machinery behind that interaction in Scala 3.
 
-The address register holds the memory location of the next instruction the CPU will execute
+## Run the walkthrough
 
-When the CPU is ready for the next instruction,it fetches this value and copies it to the instruction register
-The CPU then decodes this to know what to do next eg addition, copy operation, whatever
+Use a JDK and an sbt launcher from the repository root. The build pins
+[Scala](build.sbt) and [sbt](project/build.properties). The walkthrough was
+tested with JDK 25. The first build downloads the compiler and build tools.
 
-After the instruction is executed, the address register value increases, pointing to the next instruction
+```sh
+sbt 'runMain Main'
+```
 
-Fetch decode execute
+[Main.scala](src/main/scala/Main.scala) checks each result with assertions.
+The four application lines should be
 
-A program starts, the main function serves as the entry point, each time a new variable is encountered, its value is stacked into the designated region(memory)
+```text
+Pure outputs = List(2, 4)
+Effectful outputs = List(10, 20, 30)
+Recovered outputs = List(1, -1)
+Celsius sum = 100.0 (open, close)
+```
 
-the memory address marking the beginning of the stack is known as the `stack origin` while the `stack pointer` indicates the current topmost datum on the stack.
-The stack pointer is stored somewhere
+1. **Demand.** Filtering before `take(2)` gives 2 and 4. Swap the operations
+   and only 2 survives. The example starts with a finite collection, so
+   the saving is in how much of the stream gets processed.
+2. **Effects.** A counter stands in for a read. Constructing the program
+   leaves the counter at zero. Running it reads three times, multiplies
+   each reading by ten and stops an otherwise endless stream.
+3. **Recovery.** A source emits 1 and then fails. Its handler checks the
+   exception and supplies -1. The first output remains in the list.
+4. **Lifetime.** A simulated input records when it opens and closes. The
+   converter skips blanks, comments and malformed readings. It converts
+   32°F and 212°F to 0°C and 100°C, then stops before 50°F. The final
+   assertion checks both the sum and the cleanup events.
 
-To write something onto the stack, all that is required is to fetch the stack pointer address, add 1 to that value and the result is the memory address where we can write more data
+## Read the code in four passes
 
-when a function is called, all its local values are pushed unto the stack. it is crucial to remember the starting point of these local values because when the function concludes, we need to reset the stack pointer to its position just before the function call
+Each stage defines its own `Pull` and `Stream`. Keep imports from different
+stages in separate scopes, as in `Main`. A type from one stage cannot be
+passed directly to the next.
 
-when a function calls itself,new stack frames are successively pushed into the stack for each recursive call
+| Question | Guide | Implementation |
+| --- | --- | --- |
+| How does a consumer get the next value? | [Outputs, results and tails](simple.md) | [SimplePulls](src/main/scala/simple/SimplePulls.scala) |
+| When does a read happen? | [Effects and execution](effectful.md) | [EffectfulPulls](src/main/scala/effectful/EffectfulPulls.scala) |
+| What happens after a failure? | [Recovery](effectful.md#recovering-from-a-failure) | [ErrorHandling](src/main/scala/errorhandling/ErrorHandling.scala) |
+| Who closes a partially consumed input? | [Scopes](effectful.md#closing-a-resource) | [Resources](src/main/scala/resources/Resources.scala) |
 
- The stack pointer holds the address of the top element of the stack (the most recently pushed item). It moves up or down depending on whether items are being added (pushed) or removed (popped) from the stack
+The [FS2 notes](fs2.md) explain the shared vocabulary. All examples here use
+local implementations. This is a teaching project with no FS2 or Cats Effect
+dependency and no cancellation protocol.
 
- The stack origin might be at memory address `0x7FFFFFFF`, with a stack limit at `0x7FFF0000`, allowing for a `1MB stack`.
-The stack pointer starts near the origin (e.g., `0x7FFFFFFF`) and moves downward as the stack grows.
-When the stack pointer reaches the limit (`0x7FFF0000`), attempting to push more data will result in a stack overflow.
+## Experiment
 
-[WHY IS THE STACK SO FAST?
-](https://www.youtube.com/watch?v=N3o5yHYLviQ)
+Open the linked `.worksheet.sc` files in a Scala worksheet editor with the
+project loaded. Evaluate each file separately. The assertions check the
+results even when the editor displays only `()`. For a terminal-only workflow,
+change a value in `Main` and rerun the command above. Update the corresponding
+assertion after predicting the new result.
 
-You should depend on cats explicitly anyways since you are using it directly
+Use `sbt ';clean;test'` for a fresh build. There are no test suites in this
+repository. That command alone does not run the walkthrough or worksheets.
 
--Xms1G
--Xmx6G
--Xss8M
-
- FlatMap can now be tail recursive and avoid stackoverflow errors,
-
-  inline can appear as 
-  - inline def
-  - inline parameter
-  - transparent inline def
-  - inline if
-  - inline match
-
-  the new syntax for typeclass combines traits ( to define the abstraction),regular and extension methods and given instances( for type class instances)
+For a separate exercise in combining effects, run `sbt 'runMain TraversalExample'`.
+Traversing `List(1, 2, 3)` with an even-number check produces `None` because
+the entire list must pass. Sequencing three successful options gives
+`Some(List(1, 2, 3))`. Compare that all-or-nothing result with the first
+stream example, where each rejected value simply disappears.

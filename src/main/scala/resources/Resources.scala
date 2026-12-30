@@ -181,15 +181,15 @@ object Resources:
       val scope = Scope.root[F2]
       def go(scope: Scope[F2], p: Pull[F2, O, R2], acc: A): F2[(R2, A)] =
         p.step(scope).flatMap:
-          case StepResult.Done(_, r) => F.unit((r, init))
+          case StepResult.Done(_, r) => F.unit((r, acc))
           case StepResult.Out(newScope, hd, tl) =>
-            go(newScope, tl, f(init, hd))
+            go(newScope, tl, f(acc, hd))
       go(scope, this, init).attempt.flatMap(res =>
         scope.close.flatMap(_ => res.fold(F.raiseError, F.unit))
       )
 
     def toList[F2[x] >: F[x]: MonadThrow, O2 >: O]: F2[List[O2]] =
-      fold(List.newBuilder[O])((bldr, o) => bldr += o).map(_(1).result)
+      fold(List.newBuilder[O])((bldr, o) => bldr += o).map(_(1).result())
 
     def flatMap[F2[x] >: F[x], O2 >: O, R2](f: R => Pull[F2, O2, R2]): Pull[F2, O2, R2] =
       FlatMap(this, f)
@@ -342,7 +342,7 @@ object Resources:
         case Some((o, r)) => Pull.Output(o) ++ unfoldEval(r)(f)
 
     def fromIterator[O](itr: Iterator[O]): Stream[Nothing1, O] =
-      if itr.hasNext then Pull.Output(itr.next) >> fromIterator(itr) else Pull.done
+      if itr.hasNext then Pull.Output(itr.next()) >> fromIterator(itr) else Pull.done
 
     def raiseError[F[_], O](t: Throwable): Stream[F, O] = Pull.Error(t)
 
@@ -412,11 +412,11 @@ object ResourcesExample:
   import Resources.{Stream, Pipe}
 
   def file(path: String): Stream[Task, Source] =
-    Stream.resource(Task(Source.fromFile(path)))(s => Task({println("CLOSING"); s.close()}))
+    Stream.resource(Task(Source.fromFile(path)))(s => Task(s.close()))
 
   def lines(path: String): Stream[Task, String] =
     file(path).flatMap(source =>
-      Stream.eval(Task(source.getLines)).flatMap(Stream.fromIterator)
+      Stream.eval(Task(source.getLines())).flatMap(Stream.fromIterator)
     )
 
   val printLines: Stream[Task, Unit] = 

@@ -1,11 +1,60 @@
+import iomonad.{IO, Task}
+import java.util.concurrent.Executors
 
-object Main extends App {
+object Main:
+  def main(args: Array[String]): Unit =
+    pure()
+    val pool = Executors.newFixedThreadPool(2)
+    try
+      locally:
+        import effectful.EffectfulPulls.Stream
+        var reads = 0
+        val source = Stream.eval(IO { reads += 1; reads }).repeat
+        val program = source.map(_ * 10).take(3).toList
+        assert(reads == 0)
+        val values = program.unsafeRunSync(pool)
+        assert(values == List(10, 20, 30) && reads == 3)
+        println(s"Effectful outputs = $values")
 
-  println("Hello, World!")
+      locally:
+        import errorhandling.ErrorHandling.Stream
+        val failure = new IllegalArgumentException("invalid reading")
+        val source = Stream.eval(Task.now(1)) ++ Stream.raiseError[Task, Int](failure)
+        val recovered = source.handleErrorWith { error =>
+          assert(error eq failure)
+          Stream.eval(Task.now(-1))
+        }
+        val values = recovered.toList.unsafeRunSync(pool)
+        assert(values == List(1, -1))
+        println(s"Recovered outputs = $values")
 
-  import scala.collection.mutable.ListBuffer
-  import scala.language.higherKinds
-  import scala.language.implicitConversions
+      locally:
+        import resources.Resources.Stream
+        import resources.ResourcesExample.conversion
+        val events = scala.collection.mutable.ListBuffer.empty[String]
+        def readings = Stream.resource(Task {
+          events += "open"
+          List(" 32 ", "", "# skip", "bad", "212", "50")
+        })(_ => Task { events += "close"; () })
+        val lines = readings.flatMap(xs => Stream.fromList(xs))
+        val converted = conversion(lines).take(2)
+        val sum = converted.fold(0.0)(_ + _.toDouble).unsafeRunSync(pool)
+        val readingsToSum: Stream[Task, Int] = Stream(2, 3, 4)
+        assert(readingsToSum.fold(1)(_ + _).unsafeRunSync(pool) == 10)
+        assert(sum == 100.0 && events.toList == List("open", "close"))
+        println(s"Celsius sum = $sum (${events.mkString(", ")})")
+    finally pool.shutdown()
+
+  private def pure(): Unit =
+    import simple.SimplePulls.{Pull, Stream}
+    val source = Stream(1, 2, 3, 4, 5, 6)
+    val values = source.filter(_ % 2 == 0).take(2).toList
+    assert(values == List(2, 4))
+    val pull = Pull.Output(2) >> Pull.Output(4) >> Pull.Result("done")
+    assert(pull.fold(0)(_ + _) == ("done", 6))
+    println(s"Pure outputs = $values")
+
+object TraversalExample {
 
   /**
     * Traverse depends on the Applicative type class because we need to combine effects. An
@@ -62,38 +111,16 @@ object Main extends App {
 
   }
 
-  val result = ListTraverse
-    .traverse(List(1, 2, 3))(n => if (n % 2 == 0) Some(n) else None)(OptionApplicative)
+  def main(args: Array[String]): Unit = {
+    val result = ListTraverse.traverse(List(1, 2, 3))(
+      n => Option.when(n % 2 == 0)(n)
+    )(using OptionApplicative)
+    assert(result.isEmpty)
+    println(result)
 
-  println(result) // Output: None, since there's an odd number in the list.
-
-  implicit val optionApplicative: Applicative[Option] = new Applicative[Option] {
-
-    def pure[A](a: A): Option[A] = Some(a)
-
-    def map2[A, B, C](fa: Option[A], fb: Option[B])(f: (A, B) => C): Option[C] =
-      for {
-        a <- fa
-        b <- fb
-      } yield f(a, b)
-
+    val inputs: List[Option[Int]] = List(Some(1), Some(2), Some(3))
+    val sequenced = ListTraverse.sequence(inputs)(using OptionApplicative)
+    assert(sequenced.contains(List(1, 2, 3)))
+    println(sequenced)
   }
-
-  implicit val listTraverse: Traverse[List] = new Traverse[List] {
-
-    def traverse[G[_], A, B](fa: List[A])(f: A => G[B])(implicit G: Applicative[G]): G[List[B]] =
-      fa.foldRight(G.pure(List.empty[B])) { (a, acc) =>
-        G.map2(f(a), acc)(_ :: _)
-      }
-
-  }
-
-  //Some(List[Int]),Some(2)
-  //for {
-   //     2 <- Some(2)
-   //     List[Int] <- Some(List[Int])
-   //   } yield (2::list[Int])
-  val listOfOptions: List[Option[Int]] = List(Some(1), Some(2), Some(3))
-  val result2: Option[List[Int]]       = listTraverse.sequence(listOfOptions)
-
 }

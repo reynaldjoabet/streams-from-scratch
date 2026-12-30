@@ -1,26 +1,54 @@
-`++` or `append` operator constructs a resulting stream from a left and right input stream, by pulling on the left until it is done, then pulling on the right. It is analogous to appending lists with the ++ list concatenation operator.
+# Reading FS2 terminology alongside this project
 
-`(Stream('a', 'b') ++ Stream('x', 'y')).compile.toList`
- a stream of `a` and `b` characters is appended to a stream of `x` and `y`
+This is a vocabulary guide for readers coming from FS2. The examples use
+the local Scala types. The project has no FS2 dependency.
 
- 
-The `Stream.bracket(acquire)(release)` operator constructs a stream from an `acquire` and `release` effect. The stream outputs a single element as a result of running `acquire`. When the stream terminates, the release effect is guaranteed to run, regardless of whether the stream terminates successfully, errors or is cancelled.
+## What does it mean to reify a stream?
 
+Imagine writing a loop that reads a value, transforms it and immediately
+calls the next function. The language runtime keeps track of what should
+happen after each call. A pull makes part of that control flow explicit.
+`FlatMap(source, f)` stores both a source and the function to call when it
+finishes. This representation of an operation as data is called
+**reification**.
 
-The `release` effect is run at the end of the stream's lifetime, not at the end of the entire program.
+Because the interpreter can inspect that data, it can attach work to a
+tail, rearrange nested continuations or stop before requesting another
+value. The ordinary JVM call stack still exists. A continuation stored in a
+pull is a Scala function and can itself call other functions.
 
+## Concatenation and demand
 
-## reification
+```scala
+import simple.SimplePulls.Stream
 
-The act of changing something abstract (= existing as a thought or idea) into something real
+val letters = Stream('a', 'b') ++ Stream('x', 'y')
+assert(letters.toList == List('a', 'b', 'x', 'y'))
+assert(letters.take(3).toList == List('a', 'b', 'x'))
+```
 
-In computer science, reification is the process by which an abstract idea about a program is turned into an explicit data model or other object created in a programming language.
+The left stream supplies the first two letters. Once it finishes, `++`
+starts the right stream. The second assertion asks for just one letter
+from that side. If the left side were infinite, no request would reach
+the right side. Concatenation preserves order and does not interleave
+the inputs.
 
+## Translate familiar operations
 
-Summary: Reification means making an abstraction into a concrete value that can be manipulated at runtime
+| FS2 expression or idea | Closest local operation | Detail to watch |
+| --- | --- | --- |
+| `Stream[F, O]` | `EffectfulPulls.Stream[F, O]` | The local stream wraps a unit-result pull |
+| `Pull[F, O, R]` | `EffectfulPulls.Pull[F, O, R]` | An output node here emits a single element |
+| `evalMap` | `mapEval` | The mapping function returns an effect |
+| `compile.toList` | `toList` | The pure overload returns a list directly |
+| `compile.drain` | `run` | The local `drain` in the later stages still returns a stream |
+| `Stream.bracket(acquire)(release)` | `Resources.Stream.resource(acquire)(release)` | Cleanup is tied to a scope |
 
-[reification](https://ericnormand.me/article/reification)
+These correspondences describe intent. This interpreter steps one element
+at a time, and its local `IO` and `Task` have their own runtime. The
+resource examples cover completion, early stopping and failures represented
+by `Task`. They provide no cancellation protocol or guarantee for arbitrary
+exceptions thrown outside the effect.
 
-
-program stack(execution stack)
-
+Return to the [pure pull trace](simple.md) or follow the
+[resource lifetime walkthrough](effectful.md#closing-a-resource).

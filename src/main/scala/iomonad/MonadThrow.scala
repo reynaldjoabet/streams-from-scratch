@@ -17,10 +17,10 @@ trait MonadThrow[F[_]] extends Monad[F]:
 
   def raiseError[A](t: Throwable): F[A]
 
-// object MonadThrow:
-//   given taskInstance: MonadThrow[Task] with
-//     def unit[A](a: => A): Task[A] = Task(a)
-//     extension [A](fa: Task[A])
-//       def flatMap[B](f: A => Task[B]): Task[B] = Task.monad.flatMap(fa)(f)
-//       def attempt: Task[Try[A]] = Task.attempt(fa)
-//     def raiseError[A](err: Throwable): Task[A] = Task.raiseError(err)
+object MonadThrow:
+  given taskInstance: MonadThrow[Task] with
+    def unit[A](a: => A): Task[A] = Task(a)
+    extension [A](fa: Task[A])
+      def flatMap[B](f: A => Task[B]): Task[B] = Task.monad.flatMap(fa)(f)
+      def attempt: Task[Try[A]] = Task.attempt(fa)
+    def raiseError[A](err: Throwable): Task[A] = Task.raiseError(err)
