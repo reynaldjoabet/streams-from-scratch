@@ -3,69 +3,130 @@ package simple
 import iomonad.{IO, Monad}
 import monoids.Monoid
 import tracing.PullTrace
-import tracing.PullTrace.show
 
+/**
+ * Stage 1: Pure, demand-driven streams built on `Pull[O, R]`.
+ *
+ * There are no side effects, errors, or resource scopes here — only the core
+ * pull-based control flow:
+ *   - A [[Pull]] is an AST describing a computation that emits zero or more
+ *     outputs of type `O` and eventually terminates with one final result `R`.
+ *   - Consumers drive execution one element at a time via [[Pull.step]].
+ *   - [[Stream]] is an opaque alias for `Pull[O, Unit]` whose `flatMap`
+ *     concatenates output streams (`flatMapOutput`) rather than chaining final results.
+ */
 object SimplePulls:
 
+  /**
+   * Reified pull-based stream program.
+   *
+   * @tparam O output element type (emitted zero or more times)
+   * @tparam R terminal result type (returned once when the pull finishes)
+   */
   enum Pull[+O, +R]:
+    /** Finish immediately without emitting any output, returning `result`. */
     case Result[+R](result: R) extends Pull[Nothing, R]
+
+    /** Emit a single value `value`, then finish with `()`. */
     case Output[+O](value: O) extends Pull[O, Unit]
+
+    /**
+     * Run `source` until it finishes with some `x: X`, then continue with `f(x)`.
+     * While `source` is still emitting outputs, `f` stays attached to the tail.
+     */
     case FlatMap[X, +O, +R](source: Pull[O, X], f: X => Pull[O, R]) extends Pull[O, R]
 
-    // Keep pending work on the tail so each step exposes at most one output.
+    /**
+     * Advance this pull just enough to produce either:
+     *   - `Left(result)` if the pull has finished, or
+     *   - `Right((head, tail))` for the next emitted element and remaining program.
+     *
+     * Pending continuations stay attached to `tail` so each step exposes at most one output.
+     */
     def step: Either[R, (O, Pull[O, R])] = stepWith(PullTrace.silent)
 
+    /** Same as [[step]], emitting interpreter events to `trace`. */
     def stepWith(trace: PullTrace): Either[R, (O, Pull[O, R])] =
-      trace.log(s"Step ${show(this)}")
+      trace.log(s"Step ${trace.show(this)}")
       this match
         case Result(r) => Left(r)
         case Output(o) => Right((o, Pull.done))
         case FlatMap(source, f) => source match
+          // Right-associate `(s2.flatMap(g)).flatMap(f)` into `s2.flatMap(x => g(x).flatMap(f))`
+          // so the interpreter can inspect `s2` directly instead of recursing down left-nested FlatMaps.
           case FlatMap(s2, g) =>
             val next = s2.flatMap(x => g(x).flatMap(f))
-            trace.log(s"Reassociate → ${show(next)}")
+            trace.log(s"Reassociate → ${trace.show(next)}")
             next.stepWith(trace)
           case other => other.stepWith(trace.nested) match
             case Left(r) =>
               val next = f(r)
-              trace.log(s"Resume with ${show(r)} → ${show(next)}")
+              trace.log(s"Resume with ${trace.show(r)} → ${trace.show(next)}")
               next.stepWith(trace)
             case Right((hd, tl)) =>
+              // Do not call `f` yet — `other` still has remaining work in `tl`.
               trace.log("Keep the continuation on the tail")
               Right((hd, tl.flatMap(f)))
 
+    /** Consume all outputs in constant memory (when `A` is fixed-size), returning `(result, accumulator)`. */
     final def fold[A](init: A)(f: (A, O) => A): (R, A) =
       foldWith(PullTrace.silent)(init)(f)
 
+    /** Same as [[fold]], logging every step and accumulator update to `trace`. */
     @annotation.tailrec
     final def foldWith[A](trace: PullTrace)(init: A)(f: (A, O) => A): (R, A) =
       stepWith(trace) match
         case Left(r) =>
-          trace.log(s"Left(${show(r)}) → finish with ${show((r, init))}")
+          trace.log(s"Left(${trace.show(r)}) → finish with ${trace.show((r, init))}")
           (r, init)
         case Right((hd, tl)) =>
           val acc = f(init, hd)
-          trace.log(s"Right(${show((hd, tl))}) → accumulator ${show(acc)}")
+          trace.log(s"Right(${trace.show((hd, tl))}) → accumulator ${trace.show(acc)}")
           tl.foldWith(trace)(acc)(f)
 
+    /** Collect every emitted output into a `List` and discard the final result. */
     def toList: List[O] =
       fold(List.newBuilder[O])((bldr, o) => bldr += o)(1).result()
 
+    /** Same as [[toList]], logging interpreter steps to `trace`. */
+    def toListWith(trace: PullTrace): List[O] =
+      foldWith(trace)(List.empty[O])((acc, o) => acc :+ o)(1)
+
+    /** Sequence another pull after this one finishes, receiving this pull's final result `R`. */
     def flatMap[O2 >: O, R2](f: R => Pull[O2, R2]): Pull[O2, R2] =
       FlatMap(this, f)
 
+    /**
+     * Sequence `next` after this pull finishes, ignoring this pull's final result.
+     * `next` is passed by name so infinite or recursive pulls stay lazy.
+     */
     def >>[O2 >: O, R2](next: => Pull[O2, R2]): Pull[O2, R2] =
       flatMap(_ => next)
 
+    /** Transform the terminal result `R` without touching emitted outputs `O`. */
     def map[R2](f: R => R2): Pull[O, R2] =
       flatMap(r => Result(f(r)))
 
+    /** Emit all outputs of this pull over and over forever. */
     def repeat: Pull[O, Nothing] =
       this >> repeat
 
+    /**
+     * Observe one step of this pull as the *result* of a zero-output pull.
+     *
+     * Because `uncons` emits `Nothing`, the caller's `flatMap` can decide whether to
+     * forward the head (`Output(hd)`), skip it (`Pull.done`), transform it, or stop early.
+     * Wrapping `Result(step)` behind `Pull.done >> ...` delays stepping until demanded.
+     */
     def uncons: Pull[Nothing, Either[R, (O, Pull[O, R])]] =
       Pull.done >> Result(step)
 
+    /**
+     * Emit at most `n` outputs.
+     *
+     * Returns `None` once the budget hits 0 (without stepping the source an extra time),
+     * or `Some(r)` only if the source itself finishes before `n` elements are emitted.
+     */
     def take(n: Int): Pull[O, Option[R]] =
       if n <= 0 then Result(None)
       else uncons.flatMap:
@@ -215,6 +276,12 @@ object SimplePulls:
     extension [O](self: Pull[O, Unit])
       def toStream: Stream[O] = self
 
+  /**
+   * User-facing stream abstraction: an opaque `Pull[O, Unit]`.
+   *
+   * Unlike `Pull`'s monad (which sequences terminal results `R`), `Stream`'s monad
+   * sequences emitted outputs `O` via `flatMapOutput`.
+   */
   opaque type Stream[+O] = Pull[O, Unit]
   object Stream:
     def apply[O](os: O*): Stream[O] =
@@ -222,11 +289,17 @@ object SimplePulls:
     extension [O](self: Stream[O])
       def toPull: Pull[O, Unit] = self
 
-      def fold[A](init: A)(f: (A, O) => A): A = 
+      def fold[A](init: A)(f: (A, O) => A): A =
         self.fold(init)(f)(1)
+
+      def foldWith[A](trace: PullTrace)(init: A)(f: (A, O) => A): A =
+        self.foldWith(trace)(init)(f)(1)
 
       def toList: List[O] =
         self.toList
+
+      def toListWith(trace: PullTrace): List[O] =
+        self.toListWith(trace)
 
       def take(n: Int): Stream[O] =
         self.take(n).void
@@ -243,6 +316,7 @@ object SimplePulls:
         def flatMap[B](f: A => Stream[B]): Stream[B] =
           sa.flatMapOutput(f)
 
+  /** A reusable stream transformation from `Stream[I]` to `Stream[O]`. */
   type Pipe[-I, +O] = Stream[I] => Stream[O]
 
 end SimplePulls

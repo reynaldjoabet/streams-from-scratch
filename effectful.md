@@ -1,63 +1,65 @@
-# From a pull to a running program
+# From a pure pull to effects, errors, and resources
 
-The [pure interpreter](simple.md) can answer a request directly. A file
-reader may need to perform a read before it can answer. This chapter follows
-one request through three versions of the interpreter.
+In [simple.md](simple.md), `step` answered every request immediately. Real data
+sources—sockets, counters, databases, files—must perform an effect before they
+know the next element, can fail mid-stream, and own handles that must be closed
+even if a consumer stops early.
 
-## Represent a read
+This guide traces one request through Stages 2, 3, and 4 using real output from
+[TraceExample.scala](src/main/scala/TraceExample.scala).
 
-In [EffectfulPulls](src/main/scala/effectful/EffectfulPulls.scala),
-`Pull[F, O, R]` adds `F[_]`, a type constructor. Choose `IO` for `F`
-and a read that produces an integer has type `IO[Int]`. The pull still
-has an output type `O` and a final result type `R`.
+---
 
-| Expression | Output | Final result |
+## Stage 2: Representing an effectful read
+
+In [EffectfulPulls.scala](src/main/scala/effectful/EffectfulPulls.scala),
+`Pull[F, O, R]` adds an effect type constructor `F[_]` (such as
+[IO](src/main/scala/iomonad/IO.scala)) and two new AST constructors:
+
+* `Eval(action: F[R])` — evaluates `action` when stepped and returns its value
+  as the pull's **terminal result** `R` (emitting zero outputs).
+* `Uncons(source)` — steps `source` inside `F` and delivers the observation as
+  its own terminal result.
+
+| Expression | Output `O` | Terminal result `R` |
 | --- | --- | --- |
-| `Pull.Result(9)` | none | 9 |
-| `Pull.Output(9)` | 9 | `()` |
-| `Pull.Eval(IO.now(9))` | none | 9 after evaluation |
-| `Stream.eval(IO.now(9)).toPull` | 9 after evaluation | `()` |
+| `Pull.Result(9)` | none | `9` |
+| `Pull.Output(9)` | `9` | `()` |
+| `Pull.Eval(IO.now(9))` | none | `9` (after running `IO`) |
+| `Stream.eval(IO.now(9)).toPull` | `9` (after running `IO`) | `()` |
 
-The last row expands to `Pull.Eval(action).flatMap(Pull.Output(_))`.
-The continuation turns the result of the action into an output. This
-distinction explains why collecting the outputs of `Eval` alone gives
-an empty list even if the action produces a useful result.
+`Stream.eval(action)` is simply `Pull.Eval(action).flatMap(Pull.Output(_))`:
+`Eval` computes the value as a result, and `flatMap(Output(_))` turns that
+result into an emitted element. Pure streams still live in the same type using
+`F = Nothing1` (evaluated via a stack-safe trampoline in
+[effectful/Example.worksheet.sc](src/main/scala/effectful/Example.worksheet.sc)).
 
-The pure case is still available. `Nothing1[A]` is an alias for `Nothing`,
-so no action of that type can be supplied. The pure overload of `toList`
-uses the local trampoline interpreter to return a list directly.
-Try the [pure worksheet](src/main/scala/effectful/Example.worksheet.sc)
-before adding a runtime.
+### How `step` interprets effects
 
-## Interpret one step
+`step` now returns `F[Either[R, (O, Pull[F, O, R])]]`. Notice the two distinct
+`flatMap` operations working together:
 
-Ignoring the widening parameters, `step` now produces
-`F[Either[R, (O, Pull[F, O, R])]]`. Read from the outside in.
+1. **`F.flatMap`** (from [Monad](src/main/scala/iomonad/Monad.scala)) sequences
+   effectful steps at runtime.
+2. **`Pull.FlatMap`** is a data constructor in the pull AST.
+   (`Stream.flatMap` is a third operation, expanding each emitted element into a
+   sub-stream.)
 
-1. `F` controls how to obtain the observation. The interpreter uses
-   [Monad](src/main/scala/iomonad/Monad.scala) to lift an answer with
-   `unit` and to sequence dependent actions with `flatMap`.
-2. The inner `Either` still distinguishes completion from output. For
-   `Eval(action)`, mapping `Left` over the action gives a completed result.
-3. For `FlatMap(source, f)`, the outer `flatMap` waits for the observation.
-   On completion the interpreter calls `f` once. On output it passes the
-   head on and attaches `f` to the tail.
-4. `Uncons(source)` steps the source inside `F` and returns that observation
-   as its own result. For example, an inner `Right((7, tail))` becomes
-   `Left(Right((7, tail)))`. The outer pull finished. The inner source
-   still has a tail. A consumer can discard that tail to stop early.
+When `step` sees `Eval(action)`, it returns `action.map(Left(_))`—no effect runs
+yet. When it sees `Uncons(source)`, it calls `source.step.map(s => Left(s))`,
+wrapping the inner `Either` inside an outer `Left` so the caller's `FlatMap` can
+inspect it.
 
-There are two different operations named `flatMap` here. One sequences
-actions inside `F`. The other builds a node in the pull program. Stream
-`flatMap` adds a third use, replacing each emitted element with a stream.
+### Watch `uncons` inspect a read
 
-## Watch uncons inspect a read
-
-Run `sbt 'runMain TraceExample'`. In the second example, a read returns 7.
-The source emits that number. The consumer inspects the first output and
-multiplies it by ten. Watch where the effect starts in this excerpt.
+Run `sbt 'runMain TraceExample 3'`. Here `source` evaluates one `IO` read
+returning `7` and emits it; `first` inspects `source.uncons`, discards the tail,
+and emits `head * 10`:
 
 ```text
+Step FlatMap(Uncons(FlatMap(Eval(<action>), <continue>)), <continue>)
+  Step Uncons(FlatMap(Eval(<action>), <continue>))
+    Step FlatMap(Eval(<action>), <continue>)
       Step Eval(<action>)
 Run IO
       Action returned 7
@@ -67,181 +69,364 @@ Run IO
 Resume with Right((7, Result(()))) → Output(70)
 Step Output(70)
 Right((70, Result(()))) → accumulator 70
+Step Result(())
+Left(()) → finish with ((), 70)
 ```
 
-* **Before execution**, the interpreter can inspect `Eval` while assembling
-  an IO program. The line `Step Eval(<action>)` means it found a suspended
-  action. The counter is still zero.
-* **During execution**, the action returns 7. The first continuation turns
-  that result into an output. The indented `Output(7)` belongs to the source.
-* **At the boundary**, `Uncons` packages the observation as a result.
-  The second continuation receives both 7 and the tail. It discards the
-  tail and emits 70. The outer fold therefore adds 70 exactly once.
+Look closely at where `Run IO` appears in the log:
 
-Try replacing `Pull.Output(head * 10)` with `Pull.Output(head)` and updating
-the expected sum. Which lines change? The read and first continuation
-should be identical. The example checks that each runs once in both the
-silent and traced executions.
+1. **Before `Run IO` (description time).** Calling `first.foldWith(trace)(0)(_ + _)`
+   walks the AST down to `Step Eval(<action>)` and attaches `.map` / `.flatMap`
+   callbacks to build an `IO` description. At the `Run IO` line, `reads == 0` and
+   `resumes == 0`—not a single side effect has executed!
+2. **After `Run IO` (execution time).** `unsafeRunSync(pool)` runs the suspended
+   `IO`, producing `Action returned 7`. The source's continuation resumes with
+   `7` and emits `Output(7)`.
+3. **Crossing the `Uncons` boundary.** `Uncons` packages `Right((7, Result(())))`
+   as a *result* for the outer `FlatMap`. That continuation discards the tail and
+   emits `Output(70)`, so `foldWith` adds `70` and finishes with `((), 70)`.
 
-The trace is a diagnostic side effect. `PullTrace.console` writes to
-standard output. `PullTrace(line => ...)` sends each line to your own
-callback. Choose small inputs with simple values, since displaying an
-output or accumulator can call its string representation. The renderer
-limits nesting and hides action and continuation internals.
+### Trace an infinite `IO` stream
 
-## Predict the reads
+Run `sbt 'runMain TraceExample 4'` to watch `Stream.eval(read).repeat.map(_ * 10).take(2)`:
 
 ```scala
-import effectful.EffectfulPulls.Stream
-import iomonad.IO
-import java.util.concurrent.Executors
-
-val pool = Executors.newFixedThreadPool(2)
-try
-  var reads = 0
-  val read = IO { reads += 1; reads }
-  val program = Stream.eval(read).repeat.map(_ * 10).take(3).toList
-  assert(reads == 0)
-  assert(program.unsafeRunSync(pool) == List(10, 20, 30))
-  assert(reads == 3)
-finally pool.shutdown()
+var reads = 0
+val read = IO { reads += 1; reads }
+val program = Stream.eval(read).repeat.map(_ * 10).take(2).toListWith(trace)
+assert(reads == 0)
+trace.log("Run IO")
+val values = program.unsafeRunSync(pool)
+assert(values == List(10, 20) && reads == 2)
 ```
 
-`IO.apply` takes its argument by name. Each time the interpreter evaluates
-`read`, the counter advances. `IO.now` takes a value that has already been
-computed. Replacing `IO` with `IO.now` above would increment the counter
-once during construction and repeat the value 1 three times.
+Key lines from the real trace:
 
-| Consumer request | Read result | Mapped output | Remaining budget |
+```text
+        Step FlatMap(Eval(<action>), <continue>)
+          Step Eval(<action>)
+Run IO
+          Action returned 1
+        Resume with 1 → FlatMap(Output(1), <continue>)
+          Step Output(1)
+      Uncons returns Right((1, ...)) as a result
+    Resume with Right((1, ...)) → FlatMap(Output(10), <continue>)
+Right((10, FlatMap(Result(()), <continue>))) → accumulator List(10)
+...
+          Step Eval(<action>)
+          Action returned 2
+        Resume with 2 → FlatMap(Output(2), <continue>)
+          Step Output(2)
+      Uncons returns Right((2, ...)) as a result
+    Resume with Right((2, ...)) → FlatMap(Output(20), <continue>)
+Right((20, FlatMap(Result(()), <continue>))) → accumulator List(10, 20)
+Step FlatMap(Result(()), <continue>)
+  Step Result(())
+Resume with () → FlatMap(Result(None), <continue>)
+Step FlatMap(Result(None), <continue>)
+  Step Result(None)
+Resume with None → Result(())
+Step Result(())
+Left(()) → finish with ((), List(10, 20))
+```
+
+| Consumer request | `IO` read result | After `map(_ * 10)` | Remaining `take` budget |
 | --- | --- | --- | --- |
-| first | 1 | 10 | 2 |
-| second | 2 | 20 | 1 |
-| third | 3 | 30 | 0 |
-| check for completion | no read | none | 0 |
+| Request 1 | `1` | `10` | `1` |
+| Request 2 | `2` | `20` | `0` |
+| Next fold check | *no read* | none (`Result(None)`) | `0` |
 
-The effectful `toList` returns `IO[List[Int]]`. `unsafeRunSync` interprets
-that description and waits for the result. The executor belongs to the
-caller, so the example shuts it down in `finally`. A pool of two threads
-does not make the mapping parallel. Each step depends on the previous one.
+> **Watch out for `IO.now` vs. `IO { ... }`:** `IO.apply` takes its body by name,
+> so each step re-runs `reads += 1`. `IO.now(...)` evaluates eagerly during
+> construction and would repeat `1` forever.
+>
+> **Watch out for `map` vs. `mapEval`:** See
+> [effectful/Example2.worksheet.sc](src/main/scala/effectful/Example2.worksheet.sc).
+> Use `map` for pure `A => B` and `mapEval` for effectful `A => F[B]`; passing an
+> `IO`-returning function to `map` emits unexecuted `IO` values.
 
-The [IO worksheet](src/main/scala/effectful/Example2.worksheet.sc) changes
-`map` to `mapEval`. Use `map` for a function `A => B` and `mapEval` for
-`A => F[B]`. Using `map` with an IO-producing function would emit IO values
-without executing those inner actions.
+---
 
-| Consumer | Result for `Stream[IO, Int]` | What it retains |
-| --- | --- | --- |
-| `toList` | `IO[List[Int]]` | every output |
-| `fold(0)(_ + _)` | `IO[Int]` | the running sum |
-| `run` | `IO[Unit]` | no output values |
+## Stage 3: Recovering from a failure
 
-For another run, construct a fresh terminal action. The teaching
-implementation allocates mutable list builders and resource scopes when
-building folds. Reusing the same collected action can reuse that state.
+[ErrorHandling.scala](src/main/scala/errorhandling/ErrorHandling.scala) upgrades
+the effect constraint from `Monad` to
+[MonadThrow](src/main/scala/iomonad/MonadThrow.scala) (backed by
+[Task](src/main/scala/iomonad/Task.scala), an opaque `IO[Try[A]]`) and adds two
+AST constructors:
 
-## Recovering from a failure
+* `Error(t: Throwable)` — fails the current step with `F.raiseError(t)`.
+* `Handle(source, handler)` — runs `source`, catching failures from either
+  `Error(t)` or a failed `Eval(action)` and switching to `handler(t)`.
 
-[ErrorHandling](src/main/scala/errorhandling/ErrorHandling.scala) adds
-`Error` and `Handle`. Finishing normally, even with an empty stream, is
-different from failing. In particular, `Left(result)` from `step` still
-means normal completion. A failure travels through `F`.
+Normal completion (`Left(result)`) is distinct from failure, which travels
+through `F`. Keep fallible expressions inside `Task { ... }` rather than throwing
+during stream construction (an exception thrown while building the AST escapes
+before `Handle` is even constructed).
 
-[Task](src/main/scala/iomonad/Task.scala) wraps `IO[Try[A]]`.
-`Task(expression)` evaluates the expression inside `Try`. A nonfatal
-exception there becomes `Failure`. `Task.raiseError` creates a failed task
-directly. [MonadThrow](src/main/scala/iomonad/MonadThrow.scala) supplies
-`attempt` to inspect success or failure as data and `raiseError` to propagate
-a failure. Keep fallible work inside `Task`. Throwing while constructing
-a stream can bypass its handler.
+### Trace mid-stream error recovery
+
+Run `sbt 'runMain TraceExample 5'` (or open
+[errorhandling/Example.worksheet.sc](src/main/scala/errorhandling/Example.worksheet.sc)):
 
 ```scala
-import errorhandling.ErrorHandling.Stream
-import iomonad.Task
-import java.util.concurrent.Executors
-
-val pool = Executors.newFixedThreadPool(2)
-try
-  val error = new IllegalArgumentException("invalid reading")
-  val source = Stream.eval(Task.now(1)) ++ Stream.raiseError[Task, Int](error)
-  val recovered = source.handleErrorWith(_ => Stream.eval(Task.now(-1)))
-  assert(recovered.toList.unsafeRunSync(pool) == List(1, -1))
-finally pool.shutdown()
+val failure = new IllegalArgumentException("invalid reading")
+val source = Stream.eval(Task.now(1)) ++ Stream.raiseError[Task, Int](failure)
+val recovered = source.handleErrorWith(_ => Stream.eval(Task.now(-1)))
 ```
 
-The first step succeeds and emits 1. The interpreter wraps the remaining
-tail in the handler, so the next step is still protected. When that step
-fails, the handler supplies a replacement stream. The consumer has already
-seen 1 and now receives -1. The failed source is neither retried nor resumed.
-The sentinel is useful for demonstration. In a real data format, -1 might
-be a valid reading, so choose an explicit error representation if needed.
+Here is the complete trace produced by `recovered.toListWith(PullTrace.console)`:
 
-## Closing a resource
+```text
+Step Handle(FlatMap(FlatMap(Eval(<action>), <continue>), <continue>), <handler>)
+  Step FlatMap(FlatMap(Eval(<action>), <continue>), <continue>)
+  Reassociate → FlatMap(Eval(<action>), <continue>)
+  Step FlatMap(Eval(<action>), <continue>)
+    Step Eval(<action>)
+Run Task
+    Action returned 1
+  Resume with 1 → FlatMap(Output(1), <continue>)
+  Step FlatMap(Output(1), <continue>)
+    Step Output(1)
+  Keep the continuation on the tail
+Keep the handler on the tail
+Right((1, Handle(FlatMap(Result(()), <continue>), <handler>))) → accumulator List(1)
+Step Handle(FlatMap(Result(()), <continue>), <handler>)
+  Step FlatMap(Result(()), <continue>)
+    Step Result(())
+  Resume with () → Error(IllegalArgumentException: invalid reading)
+  Step Error(IllegalArgumentException: invalid reading)
+  Raise error IllegalArgumentException: invalid reading
+Catch IllegalArgumentException: invalid reading → recover with FlatMap(Eval(<action>), <continue>)
+Step FlatMap(Eval(<action>), <continue>)
+  Step Eval(<action>)
+  Action returned -1
+Resume with -1 → Output(-1)
+Step Output(-1)
+Right((-1, Result(()))) → accumulator List(1, -1)
+Step Result(())
+Left(()) → finish with ((), List(1, -1))
+```
 
-[Resources](src/main/scala/resources/Resources.scala) associates a cleanup
-action with a scope. Follow the [resource worksheet](src/main/scala/resources/Example.worksheet.sc)
-to see the order of events without opening a real file.
+Look at the two critical moments in this trace:
 
-1. `Stream.resource(acquire)(release)` describes acquisition. If the
-   consumer takes zero elements, acquisition never happens.
-2. After a successful acquisition, `OpenScope` registers the release
-   action in a child scope. The stream emits the acquired value. Use
-   `flatMap` to consume it while the scope remains live.
-3. `WithScope` records the scope identifiers on the tail so later steps
-   can find the active scope and return to its parent.
-4. `fold` tracks the active scope, remaining pull and accumulator. Each
-   output updates the accumulator. For `fold(1)(_ + _)` over 2, 3 and 4,
-   the successive totals are 3, 6 and 10.
-5. The root scope closes after the traversal succeeds or reports failure.
-   It closes children in reverse registration order before running its own
-   finalizer. Closing a closed scope does nothing. If a finalizer fails,
-   cleanup continues and reports the first cleanup failure, which can mask
-   the original failure.
+1. **`Keep the handler on the tail` (line 12).** When `source` emits `1`, the
+   interpreter wraps the remaining tail in `Handle(tl, <handler>)`—just like
+   `FlatMap` keeps its continuation on the tail. That is why the *second* step
+   is still protected after `1` has already been delivered to `accumulator List(1)`.
+2. **`Catch ... → recover with ...` (line 20).** Stepping the tail resumes the
+   `++` continuation, hits `Error(IllegalArgumentException: invalid reading)`,
+   and raises it into `Task`. `Handle`'s `.handleErrorWith` intercepts the error
+   and steps the recovery stream, emitting `-1` to finish with `List(1, -1)`.
 
-| Worksheet case | Result | Recorded events |
-| --- | --- | --- |
-| `take(0)` | empty list | none |
-| `take(1)` | `List(7)` | open, close |
-| failed `mapEval` | original failure | open, close |
-| `drain.toList` | empty list | open, close |
+### Why `onComplete` is not enough for resources
 
-`drain` suppresses outputs while still traversing the source. `take(0)`
-skips it. This is why two identical empty lists can have different
-resource histories. A cleanup action appended with `++` can be skipped
-when a consumer stops early. A registered finalizer remains reachable
-from the root scope.
+`ErrorHandling.Stream` defines `onComplete(cleanup)` as
+`handleErrorWith(t => cleanup ++ raiseError(t)) ++ cleanup`. That runs `cleanup`
+on normal completion and on failure—**but NOT when a consumer stops early** with
+`take(1)`! Because `take(0)` stops pulling, the `++ cleanup` tail is never
+stepped (demonstrated in
+[errorhandling/Example.worksheet.sc](src/main/scala/errorhandling/Example.worksheet.sc)).
+Solving early-termination cleanup requires lexical scopes.
+
+---
+
+## Stage 4: Closing a resource
+
+[Resources.scala](src/main/scala/resources/Resources.scala) tracks every acquired
+resource inside a tree of `Scope` objects and threads the active `Scope` through
+`step(scope)` and `StepResult` (`Done(scope, r)` / `Out(scope, head, tail)`):
+
+1. **`Stream.resource(acquire)(release)`** expands to
+   `Pull.Eval(acquire).flatMap(r => Pull.OpenScope(Pull.Output(r), Some(release(r))))`.
+   If a consumer calls `take(0)`, `Eval(acquire)` is never stepped, so the
+   resource is never opened.
+2. **`OpenScope(source, finalizer)`** registers a child scope under the current
+   scope and enters `WithScope(source, subscope.id, parent.id)`.
+3. **`WithScope`** keeps the scope open on the tail whenever `source` emits
+   (`Out`), and closes it when `source` finishes (`Done`) or fails (`Failure`).
+4. **`FlatMapOutput` is now a primitive AST constructor** (instead of being
+   implemented with `uncons`). Why? Because `source.step(scope)` returns
+   `Out(outScope, hd, tl)` carrying the *child scope* opened by `source`! Stepping
+   `f(hd)` inside `outScope` guarantees the resource remains open for the entire
+   duration of `flatMap`.
+5. **`Stream.take(n)` wraps itself in `.scope`** (`self.take(n).void.scope`),
+   creating a child scope around the `take` region so any resources acquired
+   inside `take` close *immediately* when `take` hits budget `0`—even before the
+   outer root scope finishes.
+6. **`fold` creates a root scope (`scope#0`)** and always closes it in
+   `attempt.flatMap(...)` whether traversal succeeds or fails. Closing any scope
+   is idempotent and closes all open child scopes in **reverse registration
+   (LIFO)** order before running its own finalizer.
+
+### Trace resource scopes in action
+
+Run `sbt 'runMain TraceExample 6'` to see both early termination and failure
+cleanup. Each `Step [scope#N]` shows which scope is active at that exact step.
+
+#### 6a. Early termination with `take(1)`
+
+```scala
+val pipeline =
+  Stream.resource(acquire)(release)   // acquires List(10, 20)
+    .flatMap(xs => Stream.fromList(xs))
+    .take(1)
+```
+
+Scope tree created during this run:
+
+```text
+scope#0  (root scope created by fold)
+  └── scope#1  (opened by take(1)'s .scope wrapper, no finalizer)
+        └── scope#2  (opened by Stream.resource, holds `release` finalizer)
+```
+
+Real trace from `sbt 'runMain TraceExample 6'`:
+
+```text
+Created root scope#0
+Step [scope#0] OpenScope(FlatMap(...), None)
+Run Task
+Opened scope#1 (parent: scope#0)
+OpenScope (no finalizer) → enter scope#1 (return to scope#0)
+Step [scope#1] WithScope(FlatMap(...), scope#1 → scope#0)
+...
+          Step [scope#1] Eval(<action>)
+Resource event: open
+          Action returned List(10, 20)
+        Resume with List(10, 20) → OpenScope(Output(List(10, 20)), Some(<finalizer>))
+        Step [scope#1] OpenScope(Output(List(10, 20)), Some(<finalizer>))
+        Opened scope#2 (parent: scope#1)
+        OpenScope (with finalizer) → enter scope#2 (return to scope#1)
+        Step [scope#2] WithScope(Output(List(10, 20)), scope#2 → scope#1)
+          Step [scope#2] Output(List(10, 20))
+        WithScope(scope#2) emitted List(10, 20) → keep scope open on tail
+      FlatMapOutput emits List(10, 20) in scope#2 → step inner stream
+      Step [scope#2] FlatMap(FlatMap(Output(10), <continue>), <continue>)
+      Reassociate → FlatMap(Output(10), <continue>)
+      Step [scope#2] FlatMap(Output(10), <continue>)
+        Step [scope#2] Output(10)
+      Keep the continuation on the tail
+    Uncons returns Right((10, FlatMap(Result(()), <continue>))) as a result
+...
+WithScope(scope#1) emitted 10 → keep scope open on tail
+Out(scope#1, 10, WithScope(FlatMap(Result(()), <continue>), scope#1 → scope#0)) → accumulator List(10)
+Step [scope#1] WithScope(FlatMap(Result(()), <continue>), scope#1 → scope#0)
+  Step [scope#1] FlatMap(Result(()), <continue>)
+    Step [scope#1] Result(())
+  Resume with () → FlatMap(Result(None), <continue>)
+  Step [scope#1] FlatMap(Result(None), <continue>)
+    Step [scope#1] Result(None)
+  Resume with None → Result(())
+  Step [scope#1] Result(())
+WithScope(scope#1) done → close scope#1, return to scope#0
+  Closing scope#1 (1 child scope(s))
+    Closing scope#2 (0 child scope(s))
+Resource event: close
+    Closed scope#2
+  Closed scope#1
+Done(scope#0, ()) → finish with ((), List(10))
+Traversal finished → close root scope#0
+  Closing scope#0 (1 child scope(s))
+    scope#1 already closed (no-op)
+  Closed scope#0
+```
+
+Notice every guarantee proved by that log:
+* `Output(20)` is **never stepped** because `take(1)` hits budget `0` after `10`.
+* `FlatMapOutput` steps `Stream.fromList(List(10, 20))` **inside `scope#2`**, so
+  the resource stays open while `10` is emitted.
+* As soon as `take(1)` finishes, `WithScope(scope#1) done` closes `scope#1`,
+  which cascades down to its child `scope#2` and runs `Resource event: close`
+  immediately—even before root teardown runs (where `scope#1 already closed (no-op)`
+  proves idempotence!).
+
+#### 6b. Failure during consumption
+
+```scala
+val failing =
+  Stream.resource(acquire)(release)   // acquires 7
+    .mapEval(_ => Task.raiseError[Int](new RuntimeException("bad sensor reading")))
+```
+
+Real trace:
+
+```text
+Created root scope#0
+Step [scope#0] FlatMapOutput(FlatMap(Eval(<action>), <continue>), <continue>)
+  Step [scope#0] FlatMap(Eval(<action>), <continue>)
+    Step [scope#0] Eval(<action>)
+Run Task
+Resource event: open
+    Action returned 7
+  Resume with 7 → OpenScope(Output(7), Some(<finalizer>))
+  Step [scope#0] OpenScope(Output(7), Some(<finalizer>))
+  Opened scope#1 (parent: scope#0)
+  OpenScope (with finalizer) → enter scope#1 (return to scope#0)
+  Step [scope#1] WithScope(Output(7), scope#1 → scope#0)
+    Step [scope#1] Output(7)
+  WithScope(scope#1) emitted 7 → keep scope open on tail
+FlatMapOutput emits 7 in scope#1 → step inner stream
+Step [scope#1] FlatMap(FlatMap(Eval(<action>), <continue>), <continue>)
+Reassociate → FlatMap(Eval(<action>), <continue>)
+Step [scope#1] FlatMap(Eval(<action>), <continue>)
+  Step [scope#1] Eval(<action>)
+  Action failed with RuntimeException: bad sensor reading
+Traversal failed (RuntimeException: bad sensor reading) → close root scope#0
+  Closing scope#0 (1 child scope(s))
+    Closing scope#1 (0 child scope(s))
+Resource event: close
+    Closed scope#1
+  Closed scope#0
+```
+
+When `Eval` fails inside `scope#1`, the error unwinds to `foldWith`, which closes
+root `scope#0` → child `scope#1` → runs `Resource event: close`, and then
+re-raises the original `RuntimeException: bad sensor reading`.
+
+### Resource worksheet summary
+
+Open [resources/Example.worksheet.sc](src/main/scala/resources/Example.worksheet.sc)
+to compare all four resource scenarios side by side:
+
+| Worksheet case | Result | Recorded events | Why |
+| --- | --- | --- | --- |
+| `source.take(0)` | `List()` | none | Zero demand → `Eval(acquire)` never runs |
+| `source.take(1)` | `List(7)` | `open, close` | Acquired on demand, closed when `take`'s scope exits |
+| failed `mapEval` | `Failure(err)` | `open, close` | Root scope teardown closes child scope before rethrowing |
+| `source.drain.toList` | `List()` | `open, close` | `drain` still traverses the source while discarding outputs |
+
+---
 
 ## Follow a temperature through the pipeline
 
-`ResourcesExample.conversion` composes functions with `andThen`. The order
-matters. Trimming makes a leading space before a comment harmless. Removing
-empty strings before checking `charAt(0)` makes that access valid.
+`ResourcesExample.conversion` composes six small `Pipe`s with `andThen`. Order
+matters: trimming before `nonEmpty` drops whitespace-only lines, and filtering
+out empty strings before `nonComment` makes `_.charAt(0) != '#'` safe.
 
-| Input | Decision | Output |
+| Input line | Stage decision | Output |
 | --- | --- | --- |
-| `" 32 "` | trim, parse and convert | `"0.0"` |
-| `""` | skip empty input | none |
-| `"# skip"` | skip a comment | none |
-| `"bad"` | `toDoubleOption` gives `None` | none |
-| `"212"` | convert with `(5.0 / 9.0) * (f - 32.0)` | `"100.0"` |
-| `"50"` | the downstream limit is already satisfied | none |
+| `" 32 "` | trim → parse `32.0` → `(5.0/9.0) * (32.0 - 32.0)` | `"0.0"` |
+| `""` | dropped by `nonEmpty` | none |
+| `"# skip"` | dropped by `nonComment` | none |
+| `"bad"` | `toDoubleOption == None` → `Stream()` in `asDouble` | none |
+| `"212"` | convert to Celsius | `"100.0"` |
+| `"50"` | never pulled because `take(2)` already has 2 outputs | none |
 
-The resource version returns strings ready for `writeLines`. The pure
-version in `SimplePullExamples` returns doubles. In `Main` the input is
-already in memory and the event log stands in for file access. With a
-file, `ResourcesExample.lines` acquires a `Source`, gets its iterator and
-emits lines while the source is open. Consume those lines inside the
-stream. Collecting open handles for later use can leave you with closed
-handles. The writer opens a real output path and may overwrite it.
+When reading a real file with `ResourcesExample.lines(path)`, consume the lines
+*inside* the stream (`flatMap`, `mapEval`, `fold`). Never collect an open
+`Source` or `BufferedWriter` into a `List` to use after the stream finishes—the
+scope closes those handles as soon as traversal completes.
 
 ## Where execution happens
 
-[IO](src/main/scala/iomonad/IO.scala) represents a computation as
-`Free[Par, A]`. [Free](src/main/scala/iomonad/Free.scala) stores a returned
-value, a suspended operation or a continuation. Its interpreter simplifies
-the continuation structure, then delegates suspended work to
-[Nonblocking.Par](src/main/scala/parallelism/Nonblocking.scala).
-This is the same idea as storing a pull before stepping it. One interpreter
-decides which output is needed next. The other executes the actions needed
-to obtain it.
+[IO](src/main/scala/iomonad/IO.scala) is an opaque `Free[Par, A]`.
+[Free](src/main/scala/iomonad/Free.scala) reifies monadic sequencing into
+`Return`, `Suspend`, and `FlatMap` (the same trampoline pattern as `Pull`), then
+delegates suspended work to
+[Nonblocking.Par](src/main/scala/parallelism/Nonblocking.scala). Two interpreters
+work in tandem: the **`Pull` interpreter** decides which element is needed next
+and manages scopes/handlers, while the **`IO`/`Task` interpreter** executes the
+suspended side effects required to produce it.
 
-See the [FS2 comparison](fs2.md) for the limits of this model.
+See [fs2.md](fs2.md) for how this teaching model compares with production FS2.

@@ -3,16 +3,34 @@ package resources
 
 import iomonad.{IO, Monad}
 import monoids.Monoid
+import tracing.PullTrace
 import scala.util.{Success, Failure}
 import java.util.concurrent.atomic.AtomicReference
 import java.io.BufferedWriter
 import iomonad.MonadThrow
 import iomonad.SyncTask
 
+/**
+ * Stage 4: Resource-safe streams with lexical scopes and guaranteed finalizers.
+ *
+ * Why `onComplete` from Stage 3 is not enough:
+ *   If a consumer stops early with `take(n)`, any cleanup appended with `++` is never
+ *   reached. To guarantee cleanup on normal completion, early termination, AND failure,
+ *   this stage tracks acquired resources inside a tree of [[Scope]]s:
+ *
+ *   - [[Pull.OpenScope]] opens a child scope and registers an optional finalizer.
+ *   - [[Pull.WithScope]] keeps the active scope ID attached to the tail across emitted
+ *     elements and closes it when its inner pull finishes or fails.
+ *   - [[Pull.FlatMapOutput]] is promoted to a primitive AST node (instead of being written
+ *     via `uncons`) so an outer resource scope stays open while inner streams consume it.
+ *   - [[Pull.fold]] creates a root scope and always closes it (and all remaining child
+ *     scopes in LIFO order) once traversal ends or fails.
+ */
 object Resources:
 
   type Nothing1[A] = Nothing
 
+  /** Effectful, lock-free mutable cell backed by `AtomicReference`. */
   final class Ref[F[_], A] private (
     underlying: AtomicReference[A],
     delay: [A] => (() => A) => F[A]
@@ -32,35 +50,60 @@ object Resources:
       new Ref(new AtomicReference[A](initial),
         [A] => (th: () => A) => F.unit(()).map(_ => th()))
 
+  /** Unique identity token for a [[Scope]] (compared by reference equality). */
   final class Id
 
+  /**
+   * A node in the active resource-scope tree.
+   *
+   * Each open scope holds its own finalizer and an ordered vector of child scopes.
+   * Closing a scope transitions it idempotently to `State.Closed`, closes all child
+   * scopes in reverse registration (LIFO) order, and then runs its own finalizer.
+   */
   final class Scope[F[_]](parent: Option[Scope[F]], val id: Id, state: Ref[F, Scope.State[F]])(using F: MonadThrow[F]):
     import Scope.State
 
+    /** Open a child scope with `finalizer`, attaching it to this scope (or the nearest open ancestor). */
     def open(finalizer: F[Unit]): F[Scope[F]] =
+      openWith(finalizer, PullTrace.silent)
+
+    /** Same as [[open]], logging scope creation to `trace`. */
+    def openWith(finalizer: F[Unit], trace: PullTrace): F[Scope[F]] =
       state.modify:
         case State.Open(myFinalizer, subscopes) =>
           val sub = new Scope(Some(this), new Id, Ref(State.Open(finalizer, Vector.empty)))
+          trace.log(s"Opened ${trace.scopeLabel(sub.id)} (parent: ${trace.scopeLabel(this.id)})")
           State.Open(myFinalizer, subscopes :+ sub) -> F.unit(sub)
         case State.Closed() =>
           val next = parent match
             case None => F.raiseError(new RuntimeException("root scope already closed"))
-            case Some(p) => p.open(finalizer)
+            case Some(p) => p.openWith(finalizer, trace)
           State.Closed() -> next
       .flatten
 
-    def close: F[Unit] =
+    /** Close this scope and all child scopes in LIFO order. Idempotent if already closed. */
+    def close: F[Unit] = closeWith(PullTrace.silent)
+
+    /** Same as [[close]], logging scope teardown and finalizer execution to `trace`. */
+    def closeWith(trace: PullTrace): F[Unit] =
       state.modify:
         case State.Open(finalizer, subscopes) =>
-          val finalizers = (subscopes.reverseIterator.map(_.close) ++ Iterator(finalizer)).toList
+          trace.log(s"Closing ${trace.scopeLabel(this.id)} (${subscopes.size} child scope(s))")
+          val finalizers = (subscopes.reverseIterator.map(_.closeWith(trace.nested)) ++ Iterator(finalizer)).toList
           def go(rem: List[F[Unit]], error: Option[Throwable]): F[Unit] =
             rem match
               case Nil => error match
-                case None => F.unit(())
-                case Some(t) => F.raiseError(t)
+                case None =>
+                  trace.log(s"Closed ${trace.scopeLabel(this.id)}")
+                  F.unit(())
+                case Some(t) =>
+                  trace.log(s"Closed ${trace.scopeLabel(this.id)} with finalizer error ${trace.show(t)}")
+                  F.raiseError(t)
               case hd :: tl => hd.attempt.flatMap(res => go(tl, error orElse res.toEither.swap.toOption))
           State.Closed() -> go(finalizers, None)
-        case State.Closed() => State.Closed() -> F.unit(())
+        case State.Closed() =>
+          trace.log(s"${trace.scopeLabel(this.id)} already closed (no-op)")
+          State.Closed() -> F.unit(())
       .flatten
 
     def findScope(target: Id): F[Option[Scope[F]]] =
@@ -91,6 +134,7 @@ object Resources:
     def root[F[_]](using F: MonadThrow[F]): Scope[F] =
       new Scope(None, new Id, Ref(State.Open(F.unit(()), Vector.empty)))
 
+  /** Outcome of a single resource-aware step: carries the active [[Scope]] forward. */
   enum StepResult[F[_], +O, +R]:
     case Done(scope: Scope[F], result: R)
     case Out(scope: Scope[F], head: O, tail: Pull[F, O, R])
@@ -104,6 +148,11 @@ object Resources:
     case Eval[+F[_], R](action: F[R]) extends Pull[F, Nothing, R]
     case FlatMap[+F[_], X, +O, +R](
       source: Pull[F, O, X], f: X => Pull[F, O, R]) extends Pull[F, O, R]
+    /**
+     * Primitive stream `flatMap`: steps `source` in the active scope and runs `f(hd)` in
+     * the scope returned by `Out` (keeping any resource opened by `source` alive while
+     * `f(hd)` executes).
+     */
     case FlatMapOutput[+F[_], O, +O2](
       source: Pull[F, O, Unit], f: O => Pull[F, O2, Unit]
     ) extends Pull[F, O2, Unit]
@@ -113,83 +162,154 @@ object Resources:
       source: Pull[F, O, R], handler: Throwable => Pull[F, O, R])
       extends Pull[F, O, R]
     case Error(t: Throwable) extends Pull[Nothing, Nothing, Nothing]
+    /** Open a child scope with optional `finalizer` and run `source` inside it via [[WithScope]]. */
     case OpenScope(
       source: Pull[F, O, R], finalizer: Option[F[Unit]]
     ) extends Pull[F, O, R]
+    /**
+     * Run `source` inside `scopeId`, keeping `WithScope` on any emitted tail, and closing
+     * the scope before returning to `returnScope` once `source` finishes or fails.
+     */
     case WithScope(
       source: Pull[F, O, R], scopeId: Id, returnScope: Id
     ) extends Pull[F, O, R]
 
+    /** Advance this pull by one step inside `scope`. */
     def step[F2[x] >: F[x], O2 >: O, R2 >: R](scope: Scope[F2])(
       using F: MonadThrow[F2]
     ): F2[StepResult[F2, O2, R2]] =
+      stepWith[F2, O2, R2](scope, PullTrace.silent)
+
+    /** Same as [[step]], emitting interpreter and scope-lifecycle events to `trace`. */
+    def stepWith[F2[x] >: F[x], O2 >: O, R2 >: R](scope: Scope[F2], trace: PullTrace)(
+      using F: MonadThrow[F2]
+    ): F2[StepResult[F2, O2, R2]] =
       import StepResult.{Done, Out}
+      trace.log(s"Step [${trace.scopeLabel(scope.id)}] ${trace.show(this)}")
       this match
         case Result(r) => F.unit(Done(scope, r))
         case Output(o) => F.unit(Out(scope, o, Pull.done))
-        case Eval(action) => action.map(r => Done(scope, r))
+        case Eval(action) =>
+          if trace.isEnabled then
+            action.attempt.flatMap:
+              case Success(r) =>
+                trace.log(s"Action returned ${trace.show(r)}")
+                F.unit(Done(scope, r))
+              case Failure(t) =>
+                trace.log(s"Action failed with ${trace.show(t)}")
+                F.raiseError(t)
+          else
+            action.map(r => Done(scope, r))
         case Uncons(source) =>
-          source.step(scope).map(s =>
-            Done(scope, s.toUnconsResult.asInstanceOf[R2]))
+          source.stepWith(scope, trace.nested).map: s =>
+            val obs = s.toUnconsResult
+            trace.log(s"Uncons returns ${trace.show(obs)} as a result")
+            Done(scope, obs.asInstanceOf[R2])
         case Handle(source, f) =>
           source match
             case Handle(s2, g) =>
-              s2.handleErrorWith(x =>
-                g(x).handleErrorWith(y => f(y))).step(scope)
+              val next = s2.handleErrorWith(x =>
+                g(x).handleErrorWith(y => f(y)))
+              trace.log(s"Reassociate handler → ${trace.show(next)}")
+              next.stepWith(scope, trace)
             case other =>
-              other.step(scope).map:
-                case Out(scope, hd, tl) => Out(scope, hd, Handle(tl, f))
-                case Done(scope, r) => Done(scope, r)
-              .handleErrorWith(t => f(t).step(scope))
-        case Error(t) => F.raiseError(t)
-        case FlatMap(source, f) => 
+              other.stepWith(scope, trace.nested).map:
+                case Out(outScope, hd, tl) =>
+                  trace.log("Keep the handler on the tail")
+                  Out(outScope, hd, Handle(tl, f))
+                case Done(doneScope, r) => Done(doneScope, r)
+              .handleErrorWith: t =>
+                val recovery = f(t)
+                trace.log(s"Catch ${trace.show(t)} → recover with ${trace.show(recovery)}")
+                recovery.stepWith(scope, trace)
+        case Error(t) =>
+          trace.log(s"Raise error ${trace.show(t)}")
+          F.raiseError(t)
+        case FlatMap(source, f) =>
           source match
             case FlatMap(s2, g) =>
-              s2.flatMap(x => g(x).flatMap(y => f(y))).step(scope)
-            case other => other.step(scope).flatMap:
-              case Done(scope, r) => f(r).step(scope)
-              case Out(scope, hd, tl) =>
-                F.unit(Out(scope, hd, tl.flatMap(f)))
+              val next = s2.flatMap(x => g(x).flatMap(y => f(y)))
+              trace.log(s"Reassociate → ${trace.show(next)}")
+              next.stepWith(scope, trace)
+            case other => other.stepWith(scope, trace.nested).flatMap:
+              case Done(doneScope, r) =>
+                val next = f(r)
+                trace.log(s"Resume with ${trace.show(r)} → ${trace.show(next)}")
+                next.stepWith(doneScope, trace)
+              case Out(outScope, hd, tl) =>
+                trace.log("Keep the continuation on the tail")
+                F.unit(Out(outScope, hd, tl.flatMap(f)))
         case FlatMapOutput(source, f) =>
-          source.step(scope).flatMap:
-            case Done(scope, r) => F.unit(Done(scope, r))
-            case Out(scope, hd, tl) =>
-              f(hd).flatMap(_ => tl.flatMapOutput(f)).step(scope)
+          source.stepWith(scope, trace.nested).flatMap:
+            case Done(doneScope, r) => F.unit(Done(doneScope, r))
+            case Out(outScope, hd, tl) =>
+              // Run `f(hd)` inside `outScope` so any resource acquired by `source` stays open.
+              trace.log(s"FlatMapOutput emits ${trace.show(hd)} in ${trace.scopeLabel(outScope.id)} → step inner stream")
+              f(hd).flatMap(_ => tl.flatMapOutput(f)).stepWith(outScope, trace)
         case OpenScope(source, finalizer) =>
-          scope.open(finalizer.getOrElse(F.unit(()))).flatMap(subscope => 
-            WithScope(source, subscope.id, scope.id).step(subscope))
+          val finDesc = if finalizer.isDefined then "with finalizer" else "no finalizer"
+          scope.openWith(finalizer.getOrElse(F.unit(())), trace).flatMap: subscope =>
+            trace.log(s"OpenScope ($finDesc) → enter ${trace.scopeLabel(subscope.id)} (return to ${trace.scopeLabel(scope.id)})")
+            WithScope(source, subscope.id, scope.id).stepWith(subscope, trace)
         case WithScope(source, scopeId, returnScopeId) =>
           scope.findScope(scopeId)
             .map(_.map(_ -> true).getOrElse(scope -> false))
             .flatMap:
-              case (newScope, closeAfterUse) =>
-                source.step(newScope).attempt.flatMap:
-                  case Success(Out(scope, hd, tl)) =>
-                    F.unit(Out(scope, hd,
+              case (newScope, _) =>
+                source.stepWith(newScope, trace.nested).attempt.flatMap:
+                  case Success(Out(outScope, hd, tl)) =>
+                    trace.log(s"WithScope(${trace.scopeLabel(scopeId)}) emitted ${trace.show(hd)} → keep scope open on tail")
+                    F.unit(Out(outScope, hd,
                               WithScope(tl, scopeId, returnScopeId)))
                   case Success(Done(outScope, r)) =>
                     scope.findScope(returnScopeId)
                       .map(_.getOrElse(outScope))
                       .flatMap: nextScope =>
-                        scope.close.as(Done(nextScope, r))
+                        trace.log(s"WithScope(${trace.scopeLabel(scopeId)}) done → close ${trace.scopeLabel(scope.id)}, return to ${trace.scopeLabel(nextScope.id)}")
+                        scope.closeWith(trace.nested).as(Done(nextScope, r))
                   case Failure(t) =>
-                    scope.close.flatMap(_ => F.raiseError(t))
+                    trace.log(s"WithScope(${trace.scopeLabel(scopeId)}) failed (${trace.show(t)}) → close ${trace.scopeLabel(scope.id)} and rethrow")
+                    scope.closeWith(trace.nested).flatMap(_ => F.raiseError(t))
 
+    /**
+     * Traverse all outputs inside a fresh root [[Scope]], guaranteeing that the root scope
+     * and every open child scope are closed whether the traversal succeeds or fails.
+     */
     def fold[F2[x] >: F[x], R2 >: R, A](init: A)(f: (A, O) => A)(
       using F: MonadThrow[F2]
-    ): F2[(R2, A)] = 
-      val scope = Scope.root[F2]
-      def go(scope: Scope[F2], p: Pull[F2, O, R2], acc: A): F2[(R2, A)] =
-        p.step(scope).flatMap:
-          case StepResult.Done(_, r) => F.unit((r, acc))
-          case StepResult.Out(newScope, hd, tl) =>
-            go(newScope, tl, f(acc, hd))
-      go(scope, this, init).attempt.flatMap(res =>
-        scope.close.flatMap(_ => res.fold(F.raiseError, F.unit))
-      )
+    ): F2[(R2, A)] =
+      foldWith[F2, R2, A](PullTrace.silent)(init)(f)
 
+    /** Same as [[fold]], logging steps, scope transitions, and teardown to `trace`. */
+    def foldWith[F2[x] >: F[x], R2 >: R, A](trace: PullTrace)(init: A)(f: (A, O) => A)(
+      using F: MonadThrow[F2]
+    ): F2[(R2, A)] =
+      val scope = Scope.root[F2]
+      trace.log(s"Created root ${trace.scopeLabel(scope.id)}")
+      def go(scope: Scope[F2], p: Pull[F2, O, R2], acc: A): F2[(R2, A)] =
+        p.stepWith(scope, trace).flatMap:
+          case StepResult.Done(doneScope, r) =>
+            trace.log(s"Done(${trace.scopeLabel(doneScope.id)}, ${trace.show(r)}) → finish with ${trace.show((r, acc))}")
+            F.unit((r, acc))
+          case StepResult.Out(newScope, hd, tl) =>
+            val nextAcc = f(acc, hd)
+            trace.log(s"Out(${trace.scopeLabel(newScope.id)}, ${trace.show(hd)}, ${trace.show(tl)}) → accumulator ${trace.show(nextAcc)}")
+            go(newScope, tl, nextAcc)
+      go(scope, this, init).attempt.flatMap: res =>
+        res match
+          case Success(_) =>
+            trace.log(s"Traversal finished → close root ${trace.scopeLabel(scope.id)}")
+          case Failure(t) =>
+            trace.log(s"Traversal failed (${trace.show(t)}) → close root ${trace.scopeLabel(scope.id)}")
+        scope.closeWith(trace.nested).flatMap(_ => res.fold(F.raiseError, F.unit))
+
+    /** Collect every emitted output into `F2[List[O2]]`. */
     def toList[F2[x] >: F[x]: MonadThrow, O2 >: O]: F2[List[O2]] =
       fold(List.newBuilder[O])((bldr, o) => bldr += o).map(_(1).result())
+
+    /** Same as [[toList]], logging every step and scope lifecycle event to `trace`. */
+    def toListWith[F2[x] >: F[x]: MonadThrow, O2 >: O](trace: PullTrace): F2[List[O2]] =
+      foldWith(trace)(List.empty[O2])((acc, o) => acc :+ o).map(_(1))
 
     def flatMap[F2[x] >: F[x], O2 >: O, R2](f: R => Pull[F2, O2, R2]): Pull[F2, O2, R2] =
       FlatMap(this, f)
@@ -346,20 +466,33 @@ object Resources:
 
     def raiseError[F[_], O](t: Throwable): Stream[F, O] = Pull.Error(t)
 
+    /**
+     * Acquire a resource `R` lazily when demanded, open a child scope with `release(r)`
+     * as its finalizer, and emit `r`. Use `flatMap` to consume `r` while the scope is live.
+     */
     def resource[F[_], R](acquire: F[R])(release: R => F[Unit]): Stream[F, R] =
       Pull.Eval(acquire).flatMap(r => Pull.OpenScope(Pull.Output(r), Some(release(r))))
 
     extension [F[_], O](self: Stream[F, O])
       def toPull: Pull[F, O, Unit] = self
 
-      def fold[A](init: A)(f: (A, O) => A)(using MonadThrow[F]): F[A] = 
+      def fold[A](init: A)(f: (A, O) => A)(using MonadThrow[F]): F[A] =
         self.fold(init)(f).map(_(1))
+
+      def foldWith[A](trace: PullTrace)(init: A)(f: (A, O) => A)(using MonadThrow[F]): F[A] =
+        self.foldWith(trace)(init)(f).map(_(1))
 
       def toList(using MonadThrow[F]): F[List[O]] =
         self.toList
 
+      def toListWith(trace: PullTrace)(using MonadThrow[F]): F[List[O]] =
+        self.toListWith(trace)
+
       def run(using MonadThrow[F]): F[Unit] =
         fold(())((_, _) => ()).map(_(1))
+
+      def runWith(trace: PullTrace)(using MonadThrow[F]): F[Unit] =
+        self.foldWith(trace)(())((_, _) => ()).map(_(1))
 
       def ++(that: => Stream[F, O]): Stream[F, O] =
         self >> that
@@ -367,6 +500,10 @@ object Resources:
       def repeat: Stream[F, O] =
         self.repeat
 
+      /**
+       * Emit at most `n` elements and wrap in `.scope` so any resources opened while
+       * producing those `n` elements are released as soon as `take(n)` finishes.
+       */
       def take(n: Int): Stream[F, O] =
         self.take(n).void.scope
 

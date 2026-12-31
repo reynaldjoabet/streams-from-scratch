@@ -2,21 +2,49 @@
 
 How many reads does it take to get two even numbers? From a source that starts
 at 1 and counts up, the answer is four. The consumer asks for two outputs,
-the filter skips 1 and 3, and the producer can stop after 4. This project
-builds the machinery behind that interaction in Scala 3.
+the filter skips 1 and 3, and the producer stops after 4 without ever touching
+5 or 6. This project builds that entire pull-based streaming engine from first
+principles in Scala 3—progressing from pure pulls to lazy `IO` effects,
+structured error recovery, and lexical resource scopes.
+
+## Mental model: demand flows up, values flow down
+
+A `Pull` is a small AST (data structure) describing a computation rather than
+running it eagerly. Nothing happens until a consumer (`fold`, `toList`, or
+`run`) repeatedly asks the interpreter for the **next single step**:
+
+```text
+  Consumer (fold / toList)
+        │  ▲
+ demand │  │  Right((head, tail))  or  Left(result)
+ (step) │  │
+        ▼  │
+   take(2) ──► stops as soon as budget hits 0 (no extra pull)
+        │  ▲
+        ▼  │
+   filter  ──► drops odd values internally; forwards even values
+        │  ▲
+        ▼  │
+   Source  ──► produces one value (or runs one IO/Task) per request
+```
+
+Because control flow is reified as data (`Output`, `FlatMap`, `Eval`, `Uncons`,
+`Handle`, `OpenScope`, `WithScope`), the interpreter can inspect every node,
+keep continuations and error handlers attached to the remaining tail, stop
+infinite sources immediately, and guarantee resource cleanup on early exit or
+failure.
 
 ## Run the walkthrough
 
-Use a JDK and an sbt launcher from the repository root. The build pins
-[Scala](build.sbt) and [sbt](project/build.properties). The walkthrough was
-tested with JDK 25. The first build downloads the compiler and build tools.
+Use a JDK and an `sbt` launcher from the repository root. The build pins
+[Scala](build.sbt) and [sbt](project/build.properties).
 
 ```sh
 sbt 'runMain Main'
 ```
 
-[Main.scala](src/main/scala/Main.scala) checks each result with assertions.
-The four application lines should be
+[Main.scala](src/main/scala/Main.scala) runs all four stages and checks each
+result with assertions. Its four output lines are:
 
 ```text
 Pure outputs = List(2, 4)
@@ -25,70 +53,85 @@ Recovered outputs = List(1, -1)
 Celsius sum = 100.0 (open, close)
 ```
 
-1. **Demand.** Filtering before `take(2)` gives 2 and 4. Swap the operations
-   and only 2 survives. The example starts with a finite collection, so
-   the saving is in how much of the stream gets processed.
-2. **Effects.** A counter stands in for a read. Constructing the program
-   leaves the counter at zero. Running it reads three times, multiplies
-   each reading by ten and stops an otherwise endless stream.
-3. **Recovery.** A source emits 1 and then fails. Its handler checks the
-   exception and supplies -1. The first output remains in the list.
-4. **Lifetime.** A simulated input records when it opens and closes. The
-   converter skips blanks, comments and malformed readings. It converts
-   32°F and 212°F to 0°C and 100°C, then stops before 50°F. The final
-   assertion checks both the sum and the cleanup events.
+1. **Demand (`SimplePulls`).** Filtering before `take(2)` yields `2` and `4`.
+   The consumer pulls only four elements from `Stream(1, 2, 3, 4, 5, 6)`.
+2. **Lazy effects (`EffectfulPulls`).** A mutable counter stands in for a read.
+   Constructing the stream program leaves the counter at `0`. Running it reads
+   three times, multiplies each reading by `10`, and stops an infinite `.repeat`
+   stream cleanly.
+3. **Recovery (`ErrorHandling`).** A source emits `1` and then fails. Its
+   handler stays attached to the tail, catches the failure, and emits `-1`,
+   preserving the already-emitted `1`.
+4. **Resource lifetime (`Resources`).** A simulated file logs `open` and `close`.
+   The pipeline skips blanks, comments, and malformed lines, converts `32°F` and
+   `212°F` to `0.0°C` and `100.0°C`, stops before `50°F` via `take(2)`, and
+   still closes the resource deterministically.
 
-## Watch the interpreter work
+## Watch the interpreter work with live traces
 
-Run a smaller example with the intermediate case classes visible.
+Run the full 6-part traced tour—or pass a number (`1`–`6`) to inspect a single
+scenario in isolation:
 
 ```sh
-sbt 'runMain TraceExample'
+sbt 'runMain TraceExample'      # run all 6 traced scenarios
+sbt 'runMain TraceExample 2'    # demand-driven filter + take
+sbt 'runMain TraceExample 5'    # error propagation & Handle recovery
+sbt 'runMain TraceExample 6'    # resource scopes on take(1) and failure
 ```
 
-[TraceExample.scala](src/main/scala/TraceExample.scala) first adds two outputs
-and then inspects a single IO read. Before running it, predict which value
-reaches the second accumulator, 7 or 70. Follow the indented source steps
-to see where that decision happens.
+| # | Scenario in [TraceExample.scala](src/main/scala/TraceExample.scala) | What the trace proves | Walkthrough |
+| --- | --- | --- | --- |
+| 1 | `Output(2) >> Output(4) >> Result("done")` | `FlatMap` reassociation, tail continuations, and output vs. result separation | [simple.md](simple.md#read-the-trace) |
+| 2 | `Stream(1..6).filter(_ % 2 == 0).take(2)` | Pull-based backpressure: `1` & `3` are skipped; `5` & `6` are never stepped | [simple.md](simple.md#watch-demand-stop-early) |
+| 3 | `Pull.Eval(read).flatMap(Output)` + `uncons` | Build-time AST assembly vs. run-time `IO` execution across an `Uncons` boundary | [effectful.md](effectful.md#watch-uncons-inspect-a-read) |
+| 4 | `Stream.eval(read).repeat.map(_ * 10).take(2)` | Interleaved demand on an infinite `IO` source; zero extra reads after budget hits `0` | [effectful.md](effectful.md#trace-an-infinite-io-stream) |
+| 5 | `(eval(1) ++ raiseError).handleErrorWith(...)` | `Handle` re-attaching itself to the tail after emitting `1`, then catching the error | [effectful.md](effectful.md#trace-mid-stream-error-recovery) |
+| 6 | `Stream.resource` with `take(1)` and with failure | Lexical `scope#0 → scope#1 → scope#2` lifecycle and guaranteed LIFO finalizers | [effectful.md](effectful.md#trace-resource-scopes-in-action) |
 
-Start with [the pure trace](simple.md#read-the-trace), then follow
-[the effectful trace](effectful.md#watch-uncons-inspect-a-read).
-Ordinary runs stay quiet. To trace your own pull, use
-`pull.stepWith(PullTrace.console)` for one observation or
-`pull.foldWith(PullTrace.console)(0)(_ + _)` for a sum of finite numeric
-outputs. Import `tracing.PullTrace` first. For a stream, call `toPull`
-to reach these methods. Tracing is available in the simple and effectful stages.
+### Tracing your own pulls and streams
 
-## Read the code in four passes
+Ordinary `step`, `fold`, and `toList` runs are completely silent (`PullTrace.silent`).
+Tracing is available in **all four stages** via [PullTrace.scala](src/main/scala/tracing/PullTrace.scala):
 
-Each stage defines its own `Pull` and `Stream`. Keep imports from different
-stages in separate scopes, as in `Main`. A type from one stage cannot be
-passed directly to the next.
+```scala
+import tracing.PullTrace
 
-| Question | Guide | Implementation |
-| --- | --- | --- |
-| How does a consumer get the next value? | [Outputs, results and tails](simple.md) | [SimplePulls](src/main/scala/simple/SimplePulls.scala) |
-| When does a read happen? | [Effects and execution](effectful.md) | [EffectfulPulls](src/main/scala/effectful/EffectfulPulls.scala) |
-| What happens after a failure? | [Recovery](effectful.md#recovering-from-a-failure) | [ErrorHandling](src/main/scala/errorhandling/ErrorHandling.scala) |
-| Who closes a partially consumed input? | [Scopes](effectful.md#closing-a-resource) | [Resources](src/main/scala/resources/Resources.scala) |
+// Trace a Stream directly:
+stream.toListWith(PullTrace.console)
+stream.foldWith(PullTrace.console)(0)(_ + _)
 
-The [FS2 notes](fs2.md) explain the shared vocabulary. All examples here use
-local implementations. This is a teaching project with no FS2 or Cats Effect
-dependency and no cancellation protocol.
+// Or inspect a single Pull step (or capture lines into your own sink):
+val lines = scala.collection.mutable.ListBuffer.empty[String]
+pull.stepWith(PullTrace(lines += _))
+```
+
+`PullTrace.show` inspects only already-built AST nodes—it prints `<continue>`,
+`<action>`, `<handler>`, and `<finalizer>` without ever invoking continuations
+or triggering side effects, so turning tracing on never changes program behavior.
+
+## Read the code in four stages
+
+Each stage defines its own `Pull` and `Stream` inside its own object. Keep
+imports from different stages in separate `locally:` scopes (as in `Main.scala`).
+
+| Stage & question | Guide | Implementation | Interactive worksheet |
+| --- | --- | --- | --- |
+| 1. How does a consumer pull the next value? | [simple.md](simple.md) | [SimplePulls.scala](src/main/scala/simple/SimplePulls.scala) | [simple/Example.worksheet.sc](src/main/scala/simple/Example.worksheet.sc) |
+| 2. When does an effectful read happen? | [effectful.md](effectful.md) | [EffectfulPulls.scala](src/main/scala/effectful/EffectfulPulls.scala) | [effectful/Example.worksheet.sc](src/main/scala/effectful/Example.worksheet.sc), [Example2.worksheet.sc](src/main/scala/effectful/Example2.worksheet.sc) |
+| 3. How does a stream recover from failure? | [effectful.md#recovering-from-a-failure](effectful.md#recovering-from-a-failure) | [ErrorHandling.scala](src/main/scala/errorhandling/ErrorHandling.scala) | [errorhandling/Example.worksheet.sc](src/main/scala/errorhandling/Example.worksheet.sc) |
+| 4. Who closes a partially consumed resource? | [effectful.md#closing-a-resource](effectful.md#closing-a-resource) | [Resources.scala](src/main/scala/resources/Resources.scala) | [resources/Example.worksheet.sc](src/main/scala/resources/Example.worksheet.sc) |
+
+See [fs2.md](fs2.md) for how these local primitives map onto real FS2
+terminology. This is a teaching codebase with zero external dependencies (no FS2
+or Cats Effect) and no concurrency/cancellation protocol.
 
 ## Experiment
 
-Open the linked `.worksheet.sc` files in a Scala worksheet editor with the
-project loaded. Evaluate each file separately. The assertions check the
-results even when the editor displays only `()`. For a terminal-only workflow,
-change a value in `Main` and rerun the command above. Update the corresponding
-assertion after predicting the new result.
-
-Use `sbt ';clean;test'` for a fresh build. There are no test suites in this
-repository. That command alone does not run the walkthrough or worksheets.
-
-For a separate exercise in combining effects, run `sbt 'runMain TraversalExample'`.
-Traversing `List(1, 2, 3)` with an even-number check produces `None` because
-the entire list must pass. Sequencing three successful options gives
-`Some(List(1, 2, 3))`. Compare that all-or-nothing result with the first
-stream example, where each rejected value simply disappears.
+* Open any `.worksheet.sc` file in Metals/VS Code to evaluate expressions live.
+* Modify a pipeline in [Main.scala](src/main/scala/Main.scala) or
+  [TraceExample.scala](src/main/scala/TraceExample.scala), predict the trace
+  before running, and compare your prediction against `sbt 'runMain TraceExample'`.
+* Run `sbt 'runMain TraversalExample'` for a side-by-side contrast with
+  applicative `Traverse`: traversing `List(1, 2, 3)` with an even check gives
+  `None` (all-or-nothing), whereas a stream filter simply skips odd values and
+  keeps going.

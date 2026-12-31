@@ -1,21 +1,24 @@
 # Reading FS2 terminology alongside this project
 
-This is a vocabulary guide for readers coming from FS2. The examples use
-the local Scala types. The project has no FS2 dependency.
+This is a vocabulary guide for readers coming from FS2. Every example in this
+repository uses the local Scala 3 implementations; there is no FS2 or Cats
+Effect dependency.
 
 ## What does it mean to reify a stream?
 
-Imagine writing a loop that reads a value, transforms it and immediately
-calls the next function. The language runtime keeps track of what should
-happen after each call. A pull makes part of that control flow explicit.
-`FlatMap(source, f)` stores both a source and the function to call when it
-finishes. This representation of an operation as data is called
-**reification**.
+In an ordinary loop, the JVM call stack implicitly tracks "what happens next."
+A `Pull` makes that control flow explicit as algebraic data:
 
-Because the interpreter can inspect that data, it can attach work to a
-tail, rearrange nested continuations or stop before requesting another
-value. The ordinary JVM call stack still exists. A continuation stored in a
-pull is a Scala function and can itself call other functions.
+* `FlatMap(source, f)` stores a source and the continuation to run after it finishes.
+* `Handle(source, handler)` stores a source and an error handler to keep attached
+  to every remaining tail.
+* `OpenScope` / `WithScope` store lexical scope boundaries directly in the AST.
+
+Representing control flow as inspectable data is called **reification**. Because
+the interpreter sees those nodes as values, it can right-associate nested
+`FlatMap`s, pause after a single output, stop pulling an infinite stream at
+`take(0)`, trace every step via [PullTrace](src/main/scala/tracing/PullTrace.scala),
+and guarantee resource cleanup when scopes unwind.
 
 ## Concatenation and demand
 
@@ -27,28 +30,35 @@ assert(letters.toList == List('a', 'b', 'x', 'y'))
 assert(letters.take(3).toList == List('a', 'b', 'x'))
 ```
 
-The left stream supplies the first two letters. Once it finishes, `++`
-starts the right stream. The second assertion asks for just one letter
-from that side. If the left side were infinite, no request would reach
-the right side. Concatenation preserves order and does not interleave
-the inputs.
+The left stream supplies `'a'` and `'b'`. Only after it finishes does `++` step
+the right stream, and `take(3)` stops after pulling `'x'` without ever stepping
+`'y'`. Concatenation is strictly sequential—if the left stream is infinite, the
+right stream never runs.
 
-## Translate familiar operations
+## Translate familiar FS2 operations
 
 | FS2 expression or idea | Closest local operation | Detail to watch |
 | --- | --- | --- |
-| `Stream[F, O]` | `EffectfulPulls.Stream[F, O]` | The local stream wraps a unit-result pull |
-| `Pull[F, O, R]` | `EffectfulPulls.Pull[F, O, R]` | An output node here emits a single element |
-| `evalMap` | `mapEval` | The mapping function returns an effect |
-| `compile.toList` | `toList` | The pure overload returns a list directly |
-| `compile.drain` | `run` | The local `drain` in the later stages still returns a stream |
-| `Stream.bracket(acquire)(release)` | `Resources.Stream.resource(acquire)(release)` | Cleanup is tied to a scope |
+| `Stream[F, O]` | `EffectfulPulls.Stream[F, O]` (and Stages 3–4) | Opaque alias for `Pull[F, O, Unit]` |
+| `Pull[F, O, R]` | `Pull[F, O, R]` across Stages 2–4 | `Output(o)` emits one element at a time (FS2 emits `Chunk[O]`) |
+| `Stream.eval(fa)` | `Stream.eval(fa)` | Expands to `Pull.Eval(fa).flatMap(Pull.Output(_))` |
+| `evalMap` | `mapEval` | Maps each element to an effect `O => F[O2]` |
+| `flatMap` (scope-preserving) | `Pull.FlatMapOutput` (Stage 4) | Promoted to a primitive AST node in `Resources` so outer resource scopes stay alive while inner streams run |
+| `compile.toList` | `toList` (or `toListWith(trace)`) | Stage 2's pure `Stream[Nothing1, O]` returns `List[O]` directly |
+| `compile.drain` | `run` (or `runWith(trace)`) | Local `.drain` returns `Stream[F, Nothing]` (still a stream, not an effect) |
+| `Stream.bracket(acquire)(release)` | `Resources.Stream.resource(acquire)(release)` | Registers `release` as a child `Scope` finalizer |
+| `Stream.scope` | `Resources.Stream#scope` | Opens a child `OpenScope(..., None)` (used by `take(n)` to close early) |
 
-These correspondences describe intent. This interpreter steps one element
-at a time, and its local `IO` and `Task` have their own runtime. The
-resource examples cover completion, early stopping and failures represented
-by `Task`. They provide no cancellation protocol or guarantee for arbitrary
-exceptions thrown outside the effect.
+## Limits of this teaching model
 
-Return to the [pure pull trace](simple.md) or follow the
-[resource lifetime walkthrough](effectful.md#closing-a-resource).
+* **Element-by-element stepping:** FS2 operates on `Chunk[O]` batches to amortize
+  interpreter overhead; this repo emits one element per `Output(o)` so traces
+  stay small and easy to read.
+* **No concurrency or cancellation protocol:** The local `IO` and `Task` have a
+  small trampoline + thread-pool runtime. Resource scopes guarantee cleanup on
+  normal completion, early `take(n)`, and failures captured inside `Task`, but do
+  not model fiber interruption or concurrent `merge` / `parEvalMap`.
+
+Return to [the pure pull guide](simple.md) or [the effectful, error-handling,
+and resource guide](effectful.md), or run `sbt 'runMain TraceExample'` to see
+every stage in action.

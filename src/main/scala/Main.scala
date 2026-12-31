@@ -1,25 +1,43 @@
-import iomonad.{IO, Task}
 import java.util.concurrent.Executors
 
+import iomonad.IO
+import iomonad.Task
+
+/**
+  * End-to-end walkthrough of all four stream stages in this repository:
+  *   1. Pure demand-driven streams ([[simple.SimplePulls]])
+  *   2. Lazy effectful IO streams ([[effectful.EffectfulPulls]])
+  *   3. Mid-stream error recovery ([[errorhandling.ErrorHandling]])
+  *   4. Scoped resource safety ([[resources.Resources]])
+  *
+  * Each stage defines its own `Pull` and `Stream`, so imports are kept inside separate `locally:`
+  * blocks. Run with `sbt 'runMain Main'`. For step-by-step interpreter logs, run
+  * `sbt 'runMain TraceExample'`.
+  */
 object Main:
+
   def main(args: Array[String]): Unit =
     pure()
     val pool = Executors.newFixedThreadPool(2)
     try
+      // Stage 2: Lazy effects — constructing `program` executes 0 reads;
+      // running it pulls exactly 3 reads from an otherwise infinite `.repeat` stream.
       locally:
         import effectful.EffectfulPulls.Stream
-        var reads = 0
-        val source = Stream.eval(IO { reads += 1; reads }).repeat
+        var reads   = 0
+        val source  = Stream.eval(IO { reads += 1; reads }).repeat
         val program = source.map(_ * 10).take(3).toList
         assert(reads == 0)
         val values = program.unsafeRunSync(pool)
         assert(values == List(10, 20, 30) && reads == 3)
         println(s"Effectful outputs = $values")
 
+      // Stage 3: Error recovery — `1` is emitted before the failure; `handleErrorWith`
+      // keeps the handler attached to the tail, catches `failure`, and emits `-1`.
       locally:
         import errorhandling.ErrorHandling.Stream
-        val failure = new IllegalArgumentException("invalid reading")
-        val source = Stream.eval(Task.now(1)) ++ Stream.raiseError[Task, Int](failure)
+        val failure   = new IllegalArgumentException("invalid reading")
+        val source    = Stream.eval(Task.now(1)) ++ Stream.raiseError[Task, Int](failure)
         val recovered = source.handleErrorWith { error =>
           assert(error eq failure)
           Stream.eval(Task.now(-1))
@@ -28,23 +46,27 @@ object Main:
         assert(values == List(1, -1))
         println(s"Recovered outputs = $values")
 
+      // Stage 4: Resource scopes — `take(2)` stops after converting 32°F and 212°F
+      // (skipping 50°F), yet the scope still guarantees the `close` finalizer runs.
       locally:
         import resources.Resources.Stream
         import resources.ResourcesExample.conversion
-        val events = scala.collection.mutable.ListBuffer.empty[String]
+        val events   = scala.collection.mutable.ListBuffer.empty[String]
         def readings = Stream.resource(Task {
           events += "open"
           List(" 32 ", "", "# skip", "bad", "212", "50")
         })(_ => Task { events += "close"; () })
-        val lines = readings.flatMap(xs => Stream.fromList(xs))
-        val converted = conversion(lines).take(2)
-        val sum = converted.fold(0.0)(_ + _.toDouble).unsafeRunSync(pool)
+        val lines                            = readings.flatMap(xs => Stream.fromList(xs))
+        val converted                        = conversion(lines).take(2)
+        val sum                              = converted.fold(0.0)(_ + _.toDouble).unsafeRunSync(pool)
         val readingsToSum: Stream[Task, Int] = Stream(2, 3, 4)
         assert(readingsToSum.fold(1)(_ + _).unsafeRunSync(pool) == 10)
         assert(sum == 100.0 && events.toList == List("open", "close"))
         println(s"Celsius sum = $sum (${events.mkString(", ")})")
     finally pool.shutdown()
 
+  // Stage 1: Pure pull — filtering before `take(2)` pulls 1 (skip), 2 (keep),
+  // 3 (skip), 4 (keep), and never needs to inspect 5 or 6.
   private def pure(): Unit =
     import simple.SimplePulls.{Pull, Stream}
     val source = Stream(1, 2, 3, 4, 5, 6)
@@ -112,15 +134,15 @@ object TraversalExample {
   }
 
   def main(args: Array[String]): Unit = {
-    val result = ListTraverse.traverse(List(1, 2, 3))(
-      n => Option.when(n % 2 == 0)(n)
-    )(using OptionApplicative)
+    val result =
+      ListTraverse.traverse(List(1, 2, 3))(n => Option.when(n % 2 == 0)(n))(using OptionApplicative)
     assert(result.isEmpty)
     println(result)
 
     val inputs: List[Option[Int]] = List(Some(1), Some(2), Some(3))
-    val sequenced = ListTraverse.sequence(inputs)(using OptionApplicative)
+    val sequenced                 = ListTraverse.sequence(inputs)(using OptionApplicative)
     assert(sequenced.contains(List(1, 2, 3)))
     println(sequenced)
   }
+
 }

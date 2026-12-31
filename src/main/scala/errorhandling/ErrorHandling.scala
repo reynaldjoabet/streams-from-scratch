@@ -1,63 +1,151 @@
 package errorhandling
 
-import iomonad.{IO, Monad,MonadThrow}
+import iomonad.{IO, Monad, MonadThrow}
 import monoids.Monoid
+import tracing.PullTrace
 import scala.util.{Success, Failure}
 
-
+/**
+ * Stage 3: Effectful streams with structured error raising and recovery.
+ *
+ * Extends [[effectful.EffectfulPulls]] by requiring `MonadThrow[F]` and adding two
+ * AST constructors:
+ *   - [[Pull.Error]] raises a failure directly into `F`.
+ *   - [[Pull.Handle]] protects a `source` pull with a recovery function `Throwable => Pull`.
+ *     Whenever `source` emits a head `hd`, the interpreter re-attaches `Handle(_, handler)`
+ *     to the remaining tail `tl` so subsequent steps remain protected.
+ */
 object ErrorHandling:
 
   type Nothing1[A] = Nothing
 
   enum Pull[+F[_], +O, +R]:
+    /** Finish normally with `result`, emitting nothing. */
     case Result[+R](result: R) extends Pull[Nothing, Nothing, R]
+
+    /** Emit a single element `value`, then finish with `()`. */
     case Output[+O](value: O) extends Pull[Nothing, O, Unit]
+
+    /** Suspend an effect `action: F[R]`. Failures inside `action` propagate through `F`. */
     case Eval[+F[_], R](action: F[R]) extends Pull[F, Nothing, R]
+
+    /** Sequence `f` after `source` finishes normally. Errors bypass `f` until caught by `Handle`. */
     case FlatMap[+F[_], X, +O, +R](
       source: Pull[F, O, X], f: X => Pull[F, O, R]) extends Pull[F, O, R]
+
+    /** Observe one step of `source` inside `F` as this pull's terminal result. */
     case Uncons[+F[_], +O, +R](source: Pull[F, O, R])
       extends Pull[F, Nothing, Either[R, (O, Pull[F, O, R])]]
+
+    /**
+     * Protect `source` with `handler`. If `source` fails while stepping (via `Error` or a
+     * failed `Eval`), control switches permanently to `handler(t)`. Already-emitted outputs
+     * stay delivered to downstream consumers.
+     */
     case Handle[+F[_], +O, +R](
       source: Pull[F, O, R], handler: Throwable => Pull[F, O, R])
       extends Pull[F, O, R]
+
+    /** Fail the pull immediately with `t` inside `F.raiseError(t)`. */
     case Error(t: Throwable) extends Pull[Nothing, Nothing, Nothing]
 
+    /** Advance this pull by one step inside `F2`, propagating errors via `MonadThrow`. */
     def step[F2[x] >: F[x], O2 >: O, R2 >: R](
       using F: MonadThrow[F2]
     ): F2[Either[R2, (O2, Pull[F2, O2, R2])]] =
+      stepWith[F2, O2, R2](PullTrace.silent)
+
+    /** Same as [[step]], emitting interpreter and error-handling events to `trace`. */
+    def stepWith[F2[x] >: F[x], O2 >: O, R2 >: R](trace: PullTrace)(
+      using F: MonadThrow[F2]
+    ): F2[Either[R2, (O2, Pull[F2, O2, R2])]] =
+      trace.log(s"Step ${trace.show(this)}")
       this match
         case Result(r) => F.unit(Left(r))
-        case Output(o) => F.unit(Right(o, Pull.done))
-        case Eval(action) => action.map(Left(_))
+        case Output(o) => F.unit(Right((o, Pull.done)))
+        case Eval(action) =>
+          if trace.isEnabled then
+            action.attempt.flatMap:
+              case Success(r) =>
+                trace.log(s"Action returned ${trace.show(r)}")
+                F.unit(Left(r))
+              case Failure(t) =>
+                trace.log(s"Action failed with ${trace.show(t)}")
+                F.raiseError(t)
+          else
+            action.map(Left(_))
         case Uncons(source) =>
-          source.step.map(s => Left(s.asInstanceOf[R2]))
+          source.stepWith(trace.nested).map: s =>
+            trace.log(s"Uncons returns ${trace.show(s)} as a result")
+            Left(s.asInstanceOf[R2])
         case Handle(source, f) =>
           source match
+            // Right-associate nested handlers just like FlatMap: inner handler `g` gets first
+            // shot; if `g(x)` itself fails, outer handler `f` catches that error.
             case Handle(s2, g) =>
-              s2.handleErrorWith(x => g(x).handleErrorWith(y => f(y))).step
+              val next = s2.handleErrorWith(x => g(x).handleErrorWith(y => f(y)))
+              trace.log(s"Reassociate handler → ${trace.show(next)}")
+              next.stepWith(trace)
             case other =>
-              other.step.map:
-                case Right((hd, tl)) => Right((hd, Handle(tl, f)))
+              other.stepWith(trace.nested).map:
+                case Right((hd, tl)) =>
+                  // Critical: `tl` has not run yet, so re-wrap `tl` in `Handle(tl, f)`!
+                  trace.log("Keep the handler on the tail")
+                  Right((hd, Handle(tl, f)))
                 case Left(r) => Left(r)
-              .handleErrorWith(t => f(t).step)
-        case Error(t) => F.raiseError(t)
-        case FlatMap(source, f) => 
+              .handleErrorWith: t =>
+                val recovery = f(t)
+                trace.log(s"Catch ${trace.show(t)} → recover with ${trace.show(recovery)}")
+                recovery.stepWith(trace)
+        case Error(t) =>
+          trace.log(s"Raise error ${trace.show(t)}")
+          F.raiseError(t)
+        case FlatMap(source, f) =>
           source match
             case FlatMap(s2, g) =>
-              s2.flatMap(x => g(x).flatMap(y => f(y))).step
-            case other => other.step.flatMap:
-              case Left(r) => f(r).step
-              case Right((hd, tl)) => F.unit(Right((hd, tl.flatMap(f))))
+              val next = s2.flatMap(x => g(x).flatMap(y => f(y)))
+              trace.log(s"Reassociate → ${trace.show(next)}")
+              next.stepWith(trace)
+            case other => other.stepWith(trace.nested).flatMap:
+              case Left(r) =>
+                val next = f(r)
+                trace.log(s"Resume with ${trace.show(r)} → ${trace.show(next)}")
+                next.stepWith(trace)
+              case Right((hd, tl)) =>
+                trace.log("Keep the continuation on the tail")
+                F.unit(Right((hd, tl.flatMap(f))))
 
+    /** Fold all outputs into `A` inside `F2`, short-circuiting on any unhandled error. */
     def fold[F2[x] >: F[x], R2 >: R, A](init: A)(f: (A, O) => A)(
       using F: MonadThrow[F2]
-    ): F2[(R2, A)] = 
-      step.flatMap:
-        case Left(r) => F.unit((r, init))
-        case Right((hd, tl)) => tl.fold(f(init, hd))(f)
+    ): F2[(R2, A)] =
+      foldWith[F2, R2, A](PullTrace.silent)(init)(f)
 
+    /** Same as [[fold]], logging steps, accumulator updates, and unhandled failures to `trace`. */
+    def foldWith[F2[x] >: F[x], R2 >: R, A](trace: PullTrace)(init: A)(f: (A, O) => A)(
+      using F: MonadThrow[F2]
+    ): F2[(R2, A)] =
+      val stepped: F2[(R2, A)] = stepWith[F2, O, R2](trace).flatMap:
+        case Left(r) =>
+          trace.log(s"Left(${trace.show(r)}) → finish with ${trace.show((r, init))}")
+          F.unit((r, init))
+        case Right((hd, tl)) =>
+          val acc = f(init, hd)
+          trace.log(s"Right(${trace.show((hd, tl))}) → accumulator ${trace.show(acc)}")
+          tl.foldWith[F2, R2, A](trace)(acc)(f)
+      if trace.isEnabled then
+        stepped.handleErrorWith: t =>
+          trace.log(s"Unhandled error ${trace.show(t)} → abort fold")
+          F.raiseError(t)
+      else stepped
+
+    /** Collect every emitted output into `F2[List[O2]]`. */
     def toList[F2[x] >: F[x]: MonadThrow, O2 >: O]: F2[List[O2]] =
       fold(List.newBuilder[O])((bldr, o) => bldr += o).map(_(1).result())
+
+    /** Same as [[toList]], logging every step and growing list accumulator to `trace`. */
+    def toListWith[F2[x] >: F[x]: MonadThrow, O2 >: O](trace: PullTrace): F2[List[O2]] =
+      foldWith(trace)(List.empty[O2])((acc, o) => acc :+ o).map(_(1))
 
     def flatMap[F2[x] >: F[x], O2 >: O, R2](f: R => Pull[F2, O2, R2]): Pull[F2, O2, R2] =
       FlatMap(this, f)
@@ -218,11 +306,17 @@ object ErrorHandling:
     extension [F[_], O](self: Stream[F, O])
       def toPull: Pull[F, O, Unit] = self
 
-      def fold[A](init: A)(f: (A, O) => A)(using MonadThrow[F]): F[A] = 
+      def fold[A](init: A)(f: (A, O) => A)(using MonadThrow[F]): F[A] =
         self.fold(init)(f).map(_(1))
+
+      def foldWith[A](trace: PullTrace)(init: A)(f: (A, O) => A)(using MonadThrow[F]): F[A] =
+        self.foldWith(trace)(init)(f).map(_(1))
 
       def toList(using MonadThrow[F]): F[List[O]] =
         self.toList
+
+      def toListWith(trace: PullTrace)(using MonadThrow[F]): F[List[O]] =
+        self.toListWith(trace)
 
       def run(using MonadThrow[F]): F[Unit] =
         fold(())((_, _) => ()).map(_(1))
