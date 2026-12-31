@@ -3,7 +3,7 @@ package resources
 
 import iomonad.{IO, Monad}
 import monoids.Monoid
-import tracing.PullTrace
+import tracing.{LabelledFunction, PullTrace}
 import scala.util.{Success, Failure}
 import java.util.concurrent.atomic.AtomicReference
 import java.io.BufferedWriter
@@ -208,8 +208,7 @@ object Resources:
         case Handle(source, f) =>
           source match
             case Handle(s2, g) =>
-              val next = s2.handleErrorWith(x =>
-                g(x).handleErrorWith(y => f(y)))
+              val next = s2.handleErrorWith(LabelledFunction.joined(g, f)(x => g(x).handleErrorWith(f)))
               trace.log(s"Reassociate handler → ${trace.show(next)}")
               next.stepWith(scope, trace)
             case other =>
@@ -228,7 +227,7 @@ object Resources:
         case FlatMap(source, f) =>
           source match
             case FlatMap(s2, g) =>
-              val next = s2.flatMap(x => g(x).flatMap(y => f(y)))
+              val next = s2.flatMap(LabelledFunction.joined(g, f)(x => g(x).flatMap(f)))
               trace.log(s"Reassociate → ${trace.show(next)}")
               next.stepWith(scope, trace)
             case other => other.stepWith(scope, trace.nested).flatMap:
@@ -245,7 +244,7 @@ object Resources:
             case Out(outScope, hd, tl) =>
               // Run `f(hd)` inside `outScope` so any resource acquired by `source` stays open.
               trace.log(s"FlatMapOutput emits ${trace.show(hd)} in ${trace.scopeLabel(outScope.id)} → step inner stream")
-              f(hd).flatMap(_ => tl.flatMapOutput(f)).stepWith(outScope, trace)
+              (f(hd) >> tl.flatMapOutput(f)).stepWith(outScope, trace)
         case OpenScope(source, finalizer) =>
           val finDesc = if finalizer.isDefined then "with finalizer" else "no finalizer"
           scope.openWith(finalizer.getOrElse(F.unit(())), trace).flatMap: subscope =>
@@ -316,14 +315,14 @@ object Resources:
     def toListWith[F2[x] >: F[x]: MonadThrow, O2 >: O](trace: PullTrace): F2[List[O2]] =
       foldWith(trace)(List.empty[O2])((acc, o) => acc :+ o).map(_(1))
 
-    def flatMap[F2[x] >: F[x], O2 >: O, R2](f: R => Pull[F2, O2, R2]): Pull[F2, O2, R2] =
-      FlatMap(this, f)
+    inline def flatMap[F2[x] >: F[x], O2 >: O, R2](inline f: R => Pull[F2, O2, R2]): Pull[F2, O2, R2] =
+      FlatMap(this, LabelledFunction.labelled(f))
 
-    def >>[F2[x] >: F[x], O2 >: O, R2](next: => Pull[F2, O2, R2]): Pull[F2, O2, R2] =
-      flatMap(_ => next)
+    inline def >>[F2[x] >: F[x], O2 >: O, R2](inline next: Pull[F2, O2, R2]): Pull[F2, O2, R2] =
+      FlatMap(this, LabelledFunction.andThenRun(next))
 
     def map[R2](f: R => R2): Pull[F, O, R2] =
-      this.flatMap(r => Result(f(r)))
+      FlatMap(this, LabelledFunction.named("map")(r => Result(f(r))))
 
     def repeat: Pull[F, O, Nothing] =
       this >> repeat
@@ -387,10 +386,10 @@ object Resources:
           val (s, out) = f(init, hd)
           Output(out) >> tl.mapAccumulate(s)(f)
 
-    def handleErrorWith[F2[x] >: F[x], O2 >: O, R2 >: R](
-      handler: Throwable => Pull[F2, O2, R2]
+    inline def handleErrorWith[F2[x] >: F[x], O2 >: O, R2 >: R](
+      inline handler: Throwable => Pull[F2, O2, R2]
     ): Pull[F2, O2, R2] =
-      Handle(this, handler)
+      Handle(this, LabelledFunction.labelled(handler))
 
   object Pull:
 
@@ -422,10 +421,12 @@ object Resources:
       extension [A](pa: Pull[F, O, A])
         def flatMap[B](f: A => Pull[F, O, B]): Pull[F, O, B] =
           pa.flatMap(f)
+        override def map[B](f: A => B): Pull[F, O, B] =
+          pa.map(f)
 
     extension [F[_], O](self: Pull[F, O, Unit])
-      def flatMapOutput[O2](f: O => Pull[F, O2, Unit]): Pull[F, O2, Unit] =
-        FlatMapOutput(self, f)
+      inline def flatMapOutput[O2](inline f: O => Pull[F, O2, Unit]): Pull[F, O2, Unit] =
+        FlatMapOutput(self, LabelledFunction.labelled(f))
 
     extension [F[_], O](self: Pull[F, O, Unit])
       def toStream: Stream[F, O] = self
@@ -518,7 +519,12 @@ object Resources:
       def mapEval[O2](f: O => F[O2]): Stream[F, O2] =
         self.flatMapOutput(o => Stream.eval(f(o)))
 
-      def handleErrorWith(handler: Throwable => Stream[F, O]): Stream[F, O] =
+      /** Switch to `handler(error)` when this stream fails. Traces show the handler's code. */
+      inline def handleErrorWith(inline handler: Throwable => Stream[F, O]): Stream[F, O] =
+        Stream.handleWith(self)(LabelledFunction.labelled(handler))
+
+      /** [[handleErrorWith]] for a handler that is already labelled, or has no label. */
+      def handleWith(handler: Throwable => Stream[F, O]): Stream[F, O] =
         Pull.Handle(self, handler)
 
       def onComplete(that: => Stream[F, O]): Stream[F, O] =
@@ -542,6 +548,8 @@ object Resources:
       extension [A](sa: Stream[F, A])
         def flatMap[B](f: A => Stream[F, B]): Stream[F, B] =
           sa.flatMapOutput(f)
+        override def map[B](f: A => B): Stream[F, B] =
+          sa.flatMapOutput(LabelledFunction.named("map")(a => Pull.Output(f(a))))
 
   type Pipe[F[_], -I, +O] = Stream[F, I] => Stream[F, O]
 
@@ -557,9 +565,10 @@ object ResourcesExample:
     Stream.resource(Task(Source.fromFile(path)))(s => Task(s.close()))
 
   def lines(path: String): Stream[Task, String] =
-    file(path).flatMap(source =>
-      Stream.eval(Task(source.getLines())).flatMap(Stream.fromIterator)
-    )
+    file(path).flatMap(LabelledFunction.named("read the lines") { source =>
+      Stream.eval(Task(source.getLines()))
+        .flatMap(LabelledFunction.labelled(iterator => Stream.fromIterator(iterator)))
+    })
 
   val printLines: Stream[Task, Unit] = 
     lines("build.sbt").mapEval(line => Task(println(line)))
@@ -570,11 +579,12 @@ object ResourcesExample:
     Stream.resource(Task(Files.newBufferedWriter(Paths.get(path))))(w => Task(w.close()))
 
   def writeLines(path: String): Pipe[Task, String, Unit] =
-    lines => fileWriter(path).flatMap(writer =>
+    lines => fileWriter(path).flatMap(LabelledFunction.named("write the lines") { writer =>
       lines.mapEval(line => Task:
         writer.write(line)
         writer.newLine
-      ))
+      )
+    })
 
   def toCelsius(fahrenheit: Double): Double =
     (5.0 / 9.0) * (fahrenheit - 32.0)
@@ -589,10 +599,11 @@ object ResourcesExample:
     src => src.filter(_.charAt(0) != '#')
 
   def asDouble[F[_]]: Pipe[F, String, Double] =
-    src => src.flatMap: s =>
+    src => src.flatMap(LabelledFunction.named("asDouble") { s =>
       s.toDoubleOption match
         case Some(d) => Stream(d)
         case None => Stream()
+    })
 
   def convertToCelsius[F[_]]: Pipe[F, Double, Double] =
     src => src.map(toCelsius)
@@ -608,14 +619,28 @@ object ResourcesExample:
     convertToCelsius andThen
     toString
 
-//   def convert(inputFile: String, outputFile: String): Task[Unit] = 
-//     lines(inputFile).pipe(conversion).pipe(writeLines(outputFile)).run
+  // `labelled` and `named` only make the traces easier to read. See LabelledFunction.
 
-//   def convertAll(inputFile: String, outputFile: String): Task[Unit] =
-//     lines(inputFile)
-//       .flatMap(lines).pipe(conversion).pipe(writeLines(outputFile)).run
+  /** Convert one file of Fahrenheit readings into one file of Celsius readings. */
+  def convert(
+    inputFile: String, outputFile: String, trace: PullTrace = PullTrace.silent
+  ): Task[Unit] =
+    lines(inputFile).pipe(conversion).pipe(writeLines(outputFile)).runWith(trace)
 
-//   def convertMultisink(inputFile: String): Task[Unit] =
-//     lines(inputFile).flatMap(file =>
-//       lines(file).pipe(conversion).pipe(writeLines(file + ".celsius"))).run
+  /** Convert every file listed in `inputFile`, writing all results into one `outputFile`. */
+  def convertAll(
+    inputFile: String, outputFile: String, trace: PullTrace = PullTrace.silent
+  ): Task[Unit] =
+    lines(inputFile)
+      .flatMap(LabelledFunction.labelled(file => lines(file)))
+      .pipe(conversion)
+      .pipe(writeLines(outputFile))
+      .runWith(trace)
 
+  /** Convert every file listed in `inputFile`, writing each result to its own `.celsius` file. */
+  def convertMultisink(inputFile: String, trace: PullTrace = PullTrace.silent): Task[Unit] =
+    lines(inputFile)
+      .flatMap(LabelledFunction.named("convert this file") { file =>
+        lines(file).pipe(conversion).pipe(writeLines(file + ".celsius"))
+      })
+      .runWith(trace)

@@ -57,9 +57,9 @@ returning `7` and emits it; `first` inspects `source.uncons`, discards the tail,
 and emits `head * 10`:
 
 ```text
-Step FlatMap(Uncons(FlatMap(Eval(<action>), <continue>)), <continue>)
-  Step Uncons(FlatMap(Eval(<action>), <continue>))
-    Step FlatMap(Eval(<action>), <continue>)
+Step FlatMap(Uncons(FlatMap(Eval(<action>), <emit the reading>)), <emit head * 10>)
+  Step Uncons(FlatMap(Eval(<action>), <emit the reading>))
+    Step FlatMap(Eval(<action>), <emit the reading>)
       Step Eval(<action>)
 Run IO
       Action returned 7
@@ -103,27 +103,27 @@ assert(values == List(10, 20) && reads == 2)
 Key lines from the real trace:
 
 ```text
-        Step FlatMap(Eval(<action>), <continue>)
+        Step FlatMap(Eval(<action>), <Pull.Output(_); then repeat>)
           Step Eval(<action>)
 Run IO
           Action returned 1
-        Resume with 1 → FlatMap(Output(1), <continue>)
+        Resume with 1 → FlatMap(Output(1), <then repeat>)
           Step Output(1)
       Uncons returns Right((1, ...)) as a result
-    Resume with Right((1, ...)) → FlatMap(Output(10), <continue>)
-Right((10, FlatMap(Result(()), <continue>))) → accumulator List(10)
+    Resume with Right((1, ...)) → FlatMap(Output(10), <then tl.mapOutput(f)>)
+Right((10, FlatMap(Result(()), <then tl.take(n - 1); map>))) → accumulator List(10)
 ...
           Step Eval(<action>)
           Action returned 2
-        Resume with 2 → FlatMap(Output(2), <continue>)
+        Resume with 2 → FlatMap(Output(2), <then repeat>)
           Step Output(2)
       Uncons returns Right((2, ...)) as a result
-    Resume with Right((2, ...)) → FlatMap(Output(20), <continue>)
-Right((20, FlatMap(Result(()), <continue>))) → accumulator List(10, 20)
-Step FlatMap(Result(()), <continue>)
+    Resume with Right((2, ...)) → FlatMap(Output(20), <then tl.mapOutput(f)>)
+Right((20, FlatMap(Result(()), <then tl.take(n - 1); map>))) → accumulator List(10, 20)
+Step FlatMap(Result(()), <then tl.take(n - 1); map>)
   Step Result(())
-Resume with () → FlatMap(Result(None), <continue>)
-Step FlatMap(Result(None), <continue>)
+Resume with () → FlatMap(Result(None), <map>)
+Step FlatMap(Result(None), <map>)
   Step Result(None)
 Resume with None → Result(())
 Step Result(())
@@ -178,27 +178,27 @@ val recovered = source.handleErrorWith(_ => Stream.eval(Task.now(-1)))
 Here is the complete trace produced by `recovered.toListWith(PullTrace.console)`:
 
 ```text
-Step Handle(FlatMap(FlatMap(Eval(<action>), <continue>), <continue>), <handler>)
-  Step FlatMap(FlatMap(Eval(<action>), <continue>), <continue>)
-  Reassociate → FlatMap(Eval(<action>), <continue>)
-  Step FlatMap(Eval(<action>), <continue>)
+Step Handle(FlatMap(FlatMap(Eval(<action>), <Pull.Output(_)>), <then that>), <_ => Stream.eval(Task.now(-1))>)
+  Step FlatMap(FlatMap(Eval(<action>), <Pull.Output(_)>), <then that>)
+  Reassociate → FlatMap(Eval(<action>), <Pull.Output(_); then that>)
+  Step FlatMap(Eval(<action>), <Pull.Output(_); then that>)
     Step Eval(<action>)
 Run Task
     Action returned 1
-  Resume with 1 → FlatMap(Output(1), <continue>)
-  Step FlatMap(Output(1), <continue>)
+  Resume with 1 → FlatMap(Output(1), <then that>)
+  Step FlatMap(Output(1), <then that>)
     Step Output(1)
   Keep the continuation on the tail
 Keep the handler on the tail
-Right((1, Handle(FlatMap(Result(()), <continue>), <handler>))) → accumulator List(1)
-Step Handle(FlatMap(Result(()), <continue>), <handler>)
-  Step FlatMap(Result(()), <continue>)
+Right((1, Handle(FlatMap(Result(()), <then that>), <_ => Stream.eval(Task.now(-1))>))) → accumulator List(1)
+Step Handle(FlatMap(Result(()), <then that>), <_ => Stream.eval(Task.now(-1))>)
+  Step FlatMap(Result(()), <then that>)
     Step Result(())
   Resume with () → Error(IllegalArgumentException: invalid reading)
   Step Error(IllegalArgumentException: invalid reading)
   Raise error IllegalArgumentException: invalid reading
-Catch IllegalArgumentException: invalid reading → recover with FlatMap(Eval(<action>), <continue>)
-Step FlatMap(Eval(<action>), <continue>)
+Catch IllegalArgumentException: invalid reading → recover with FlatMap(Eval(<action>), <Pull.Output(_)>)
+Step FlatMap(Eval(<action>), <Pull.Output(_)>)
   Step Eval(<action>)
   Action returned -1
 Resume with -1 → Output(-1)
@@ -211,7 +211,7 @@ Left(()) → finish with ((), List(1, -1))
 Look at the two critical moments in this trace:
 
 1. **`Keep the handler on the tail` (line 12).** When `source` emits `1`, the
-   interpreter wraps the remaining tail in `Handle(tl, <handler>)`—just like
+   interpreter wraps the remaining tail in `Handle(tl, <_ => Stream.eval(Task.now(-1))>)`—just like
    `FlatMap` keeps its continuation on the tail. That is why the *second* step
    is still protected after `1` has already been delivered to `accumulator List(1)`.
 2. **`Catch ... → recover with ...` (line 20).** Stepping the tail resumes the
@@ -302,20 +302,20 @@ Resource event: open
           Step [scope#2] Output(List(10, 20))
         WithScope(scope#2) emitted List(10, 20) → keep scope open on tail
       FlatMapOutput emits List(10, 20) in scope#2 → step inner stream
-      Step [scope#2] FlatMap(FlatMap(Output(10), <continue>), <continue>)
-      Reassociate → FlatMap(Output(10), <continue>)
-      Step [scope#2] FlatMap(Output(10), <continue>)
+      Step [scope#2] FlatMap(FlatMap(Output(10), <then fromList(tl)>), <then tl.flatMapOutput(f)>)
+      Reassociate → FlatMap(Output(10), <then fromList(tl); then tl.flatMapOutput(f)>)
+      Step [scope#2] FlatMap(Output(10), <then fromList(tl); then tl.flatMapOutput(f)>)
         Step [scope#2] Output(10)
       Keep the continuation on the tail
-    Uncons returns Right((10, FlatMap(Result(()), <continue>))) as a result
+    Uncons returns Right((10, FlatMap(Result(()), <then fromList(tl); then tl.flatMapOutput(f)>))) as a result
 ...
 WithScope(scope#1) emitted 10 → keep scope open on tail
-Out(scope#1, 10, WithScope(FlatMap(Result(()), <continue>), scope#1 → scope#0)) → accumulator List(10)
-Step [scope#1] WithScope(FlatMap(Result(()), <continue>), scope#1 → scope#0)
-  Step [scope#1] FlatMap(Result(()), <continue>)
+Out(scope#1, 10, WithScope(FlatMap(Result(()), <then tl.take(n - 1); map>), scope#1 → scope#0)) → accumulator List(10)
+Step [scope#1] WithScope(FlatMap(Result(()), <then tl.take(n - 1); map>), scope#1 → scope#0)
+  Step [scope#1] FlatMap(Result(()), <then tl.take(n - 1); map>)
     Step [scope#1] Result(())
-  Resume with () → FlatMap(Result(None), <continue>)
-  Step [scope#1] FlatMap(Result(None), <continue>)
+  Resume with () → FlatMap(Result(None), <map>)
+  Step [scope#1] FlatMap(Result(None), <map>)
     Step [scope#1] Result(None)
   Resume with None → Result(())
   Step [scope#1] Result(())
@@ -353,8 +353,8 @@ Real trace:
 
 ```text
 Created root scope#0
-Step [scope#0] FlatMapOutput(FlatMap(Eval(<action>), <continue>), <continue>)
-  Step [scope#0] FlatMap(Eval(<action>), <continue>)
+Step [scope#0] FlatMapOutput(FlatMap(Eval(<action>), <resource>), <o => Stream.eval(f(o))>)
+  Step [scope#0] FlatMap(Eval(<action>), <resource>)
     Step [scope#0] Eval(<action>)
 Run Task
 Resource event: open
@@ -367,9 +367,9 @@ Resource event: open
     Step [scope#1] Output(7)
   WithScope(scope#1) emitted 7 → keep scope open on tail
 FlatMapOutput emits 7 in scope#1 → step inner stream
-Step [scope#1] FlatMap(FlatMap(Eval(<action>), <continue>), <continue>)
-Reassociate → FlatMap(Eval(<action>), <continue>)
-Step [scope#1] FlatMap(Eval(<action>), <continue>)
+Step [scope#1] FlatMap(FlatMap(Eval(<action>), <Pull.Output(_)>), <then tl.flatMapOutput(f)>)
+Reassociate → FlatMap(Eval(<action>), <Pull.Output(_); then tl.flatMapOutput(f)>)
+Step [scope#1] FlatMap(Eval(<action>), <Pull.Output(_); then tl.flatMapOutput(f)>)
   Step [scope#1] Eval(<action>)
   Action failed with RuntimeException: bad sensor reading
 Traversal failed (RuntimeException: bad sensor reading) → close root scope#0

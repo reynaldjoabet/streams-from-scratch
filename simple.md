@@ -57,25 +57,28 @@ whereas `toList` retains every emitted element.
 Run `sbt 'runMain TraceExample 1'` to watch the interpreter execute `numbers.foldWith(PullTrace.console)(0)(_ + _)` step by step:
 
 ```text
-Step FlatMap(FlatMap(Output(2), <continue>), <continue>)
-Reassociate → FlatMap(Output(2), <continue>)
-Step FlatMap(Output(2), <continue>)
+Step FlatMap(FlatMap(Output(2), <then Pull.Output(4)>), <then Pull.Result("done")>)
+Reassociate → FlatMap(Output(2), <then Pull.Output(4); then Pull.Result("done")>)
+Step FlatMap(Output(2), <then Pull.Output(4); then Pull.Result("done")>)
   Step Output(2)
 Keep the continuation on the tail
-Right((2, FlatMap(Result(()), <continue>))) → accumulator 2
-Step FlatMap(Result(()), <continue>)
+Right((2, FlatMap(Result(()), <then Pull.Output(4); then Pull.Result("done")>))) → accumulator 2
+Step FlatMap(Result(()), <then Pull.Output(4); then Pull.Result("done")>)
   Step Result(())
-Resume with () → FlatMap(Output(4), <continue>)
-Step FlatMap(Output(4), <continue>)
+Resume with () → FlatMap(Output(4), <then Pull.Result("done")>)
+Step FlatMap(Output(4), <then Pull.Result("done")>)
   Step Output(4)
 Keep the continuation on the tail
-Right((4, FlatMap(Result(()), <continue>))) → accumulator 6
-Step FlatMap(Result(()), <continue>)
+Right((4, FlatMap(Result(()), <then Pull.Result("done")>))) → accumulator 6
+Step FlatMap(Result(()), <then Pull.Result("done")>)
   Step Result(())
 Resume with () → Result("done")
 Step Result("done")
 Left("done") → finish with ("done", 6)
 ```
+
+The text in `<...>` says what each `FlatMap` does next. See
+[how to read the labels](README.md#how-to-read-the-labels).
 
 Read this trace in four short phases:
 
@@ -84,19 +87,19 @@ Read this trace in four short phases:
    `FlatMap(FlatMap(Output(2), f1), f2)`. Before stepping the inner source, the
    interpreter applies the monad associativity law:
    `(s2.flatMap(g)).flatMap(f)` becomes `s2.flatMap(x => g(x).flatMap(f))`.
-   The two `<continue>` functions merge into one without calling either yet,
-   exposing `Output(2)` immediately at the left edge.
+   The two continuations merge into one (`<first; second>`) without calling
+   either yet, exposing `Output(2)` immediately at the left edge.
 2. **Emitting `2` and saving the tail (lines 3–6).** Indented `  Step Output(2)`
    steps the source of `FlatMap`. `Output(2)` returns `Right((2, Result(())))`.
-   The enclosing `FlatMap` cannot invoke `<continue>` yet—if it did, it would
+   The enclosing `FlatMap` cannot invoke its continuation yet—if it did, it would
    lose the rest of the pipeline. Instead it logs `Keep the continuation on the tail`
-   and hands `Right((2, FlatMap(Result(()), <continue>)))` to `foldWith`,
+   and hands `Right((2, FlatMap(Result(()), <...>)))` to `foldWith`,
    updating the accumulator to `2`.
 3. **Resuming the tail to emit `4` (lines 7–13).** On the next fold iteration,
-   stepping `FlatMap(Result(()), <continue>)` hits `Result(())`, so the
-   interpreter finally invokes `<continue>(())` and reveals
-   `FlatMap(Output(4), <continue>)`. Stepping that emits `4`, updates the
-   accumulator to `6`, and leaves another `FlatMap(Result(()), <continue>)`.
+   stepping `FlatMap(Result(()), <...>)` hits `Result(())`, so the
+   interpreter finally runs `then Pull.Output(4)` and reveals
+   `FlatMap(Output(4), <then Pull.Result("done")>)`. Stepping that emits `4`, updates the
+   accumulator to `6`, and leaves `FlatMap(Result(()), <then Pull.Result("done")>)`.
 4. **Reaching `Result("done")` (lines 14–18).** Stepping the final `Result(())`
    invokes the last continuation, returning `Result("done")`. `foldWith` sees
    `Left("done")` and terminates with `("done", 6)`.
@@ -153,21 +156,21 @@ way down through every stage—even on a completely pure stream (`Stream[Nothing
 Run `sbt 'runMain TraceExample 2'` to trace `Stream(1, 2, 3, 4, 5, 6).filter(_ % 2 == 0).take(2)`:
 
 ```text
-Step FlatMap(Uncons(FlatMap(Uncons(FlatMap(Output(1), <continue>)), <continue>)), <continue>)
+Step FlatMap(Uncons(FlatMap(Uncons(FlatMap(Output(1), <then fromList(tl)>)), <filter>)), <take; map>)
   Step Uncons(...)                 ← take asks filter for element #1
     Step FlatMap(Uncons(...))
       Step Uncons(...)             ← filter asks source for its next element
-        Step FlatMap(Output(1), <continue>)
+        Step FlatMap(Output(1), <then fromList(tl)>)
           Step Output(1)           ← source emits 1
       Uncons returns Right((1, ...)) as a result
-    Resume with Right((1, ...)) → FlatMap(Result(()), <continue>)   ← 1 is odd: dropped!
+    Resume with Right((1, ...)) → FlatMap(Result(()), <then tl.filter(p)>)   ← 1 is odd: dropped!
     ...
-        Resume with () → FlatMap(Output(2), <continue>)
+        Resume with () → FlatMap(Output(2), <then fromList(tl)>)
           Step Output(2)           ← source emits 2
       Uncons returns Right((2, ...)) as a result
-    Resume with Right((2, ...)) → FlatMap(Output(2), <continue>)    ← 2 is even: forwarded!
+    Resume with Right((2, ...)) → FlatMap(Output(2), <then tl.filter(p)>)    ← 2 is even: forwarded!
   Uncons returns Right((2, ...)) as a result
-Right((2, FlatMap(Result(()), <continue>))) → accumulator List(2)   ← budget: 2 → 1
+Right((2, FlatMap(Result(()), <then tl.take(n - 1); map>))) → accumulator List(2)   ← budget: 2 → 1
 ```
 
 On the next consumer request, `filter` pulls `3` (odd → `Result(())`, dropped)
@@ -175,11 +178,11 @@ and then `4` (even → forwarded to `take`, updating the accumulator to
 `List(2, 4)` and lowering the budget to `0`). Look at the very end of Trace 2:
 
 ```text
-Right((4, FlatMap(Result(()), <continue>))) → accumulator List(2, 4)
-Step FlatMap(Result(()), <continue>)
+Right((4, FlatMap(Result(()), <then tl.take(n - 1); map>))) → accumulator List(2, 4)
+Step FlatMap(Result(()), <then tl.take(n - 1); map>)
   Step Result(())
-Resume with () → FlatMap(Result(None), <continue>)
-Step FlatMap(Result(None), <continue>)
+Resume with () → FlatMap(Result(None), <map>)
+Step FlatMap(Result(None), <map>)
   Step Result(None)
 Resume with None → Result(())
 Step Result(())

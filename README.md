@@ -79,6 +79,33 @@ sbt 'runMain TraceExample 5'    # error propagation & Handle recovery
 sbt 'runMain TraceExample 6'    # resource scopes on take(1) and failure
 ```
 
+Each example is also a program of its own, so you can open one file, change it
+and run it with your editor's Run button or with sbt:
+
+| # | Run it alone | File |
+| --- | --- | --- |
+| 1 | `sbt 'runMain examples.ReassociationTrace'` | [ReassociationTrace.scala](src/main/scala/examples/ReassociationTrace.scala) |
+| 2 | `sbt 'runMain examples.FilterTakeTrace'` | [FilterTakeTrace.scala](src/main/scala/examples/FilterTakeTrace.scala) |
+| 3 | `sbt 'runMain examples.UnconsReadTrace'` | [UnconsReadTrace.scala](src/main/scala/examples/UnconsReadTrace.scala) |
+| 4 | `sbt 'runMain examples.InfiniteReadTrace'` | [InfiniteReadTrace.scala](src/main/scala/examples/InfiniteReadTrace.scala) |
+| 5 | `sbt 'runMain examples.ErrorRecoveryTrace'` | [ErrorRecoveryTrace.scala](src/main/scala/examples/ErrorRecoveryTrace.scala) |
+| 6a | `sbt 'runMain examples.ResourceEarlyStopTrace'` | [ResourceEarlyStopTrace.scala](src/main/scala/examples/ResourceEarlyStopTrace.scala) |
+| 6b | `sbt 'runMain examples.ResourceFailureTrace'` | [ResourceFailureTrace.scala](src/main/scala/examples/ResourceFailureTrace.scala) |
+| 7 | `sbt 'runMain examples.ReadLinesTrace'` | [ReadLinesTrace.scala](src/main/scala/examples/ReadLinesTrace.scala) |
+| 8 | `sbt 'runMain examples.ConversionTrace'` | [ConversionTrace.scala](src/main/scala/examples/ConversionTrace.scala) |
+| 9 | `sbt 'runMain examples.ConvertFileTrace'` | [ConvertFileTrace.scala](src/main/scala/examples/ConvertFileTrace.scala) |
+| 10 | `sbt 'runMain examples.ConvertAllTrace'` | [ConvertAllTrace.scala](src/main/scala/examples/ConvertAllTrace.scala) |
+| 11 | `sbt 'runMain examples.ConvertMultisinkTrace'` | [ConvertMultisinkTrace.scala](src/main/scala/examples/ConvertMultisinkTrace.scala) |
+
+Examples 7 to 11 trace the file programs in
+[Resources.scala](src/main/scala/resources/Resources.scala) and are not part of the
+`TraceExample` tour. The files they read and write stay in `target/trace-examples/`,
+so you can open them. Their traces are long. To follow only the resources, filter them:
+
+```sh
+sbt 'runMain examples.ConvertAllTrace' | grep -E 'Opened|Closed'
+```
+
 | # | Scenario in [TraceExample.scala](src/main/scala/TraceExample.scala) | What the trace proves | Walkthrough |
 | --- | --- | --- | --- |
 | 1 | `Output(2) >> Output(4) >> Result("done")` | `FlatMap` reassociation, tail continuations, and output vs. result separation | [simple.md](simple.md#read-the-trace) |
@@ -105,9 +132,41 @@ val lines = scala.collection.mutable.ListBuffer.empty[String]
 pull.stepWith(PullTrace(lines += _))
 ```
 
-`PullTrace.show` inspects only already-built AST nodes—it prints `<continue>`,
-`<action>`, `<handler>`, and `<finalizer>` without ever invoking continuations
-or triggering side effects, so turning tracing on never changes program behavior.
+`PullTrace.show` inspects only already-built AST nodes. It never calls a
+continuation or runs an effect, so turning tracing on never changes program
+behavior.
+
+### How to read the labels
+
+A `FlatMap` holds a function that runs later. The trace prints what that function
+does in `<...>`:
+
+| In the trace | Meaning |
+| --- | --- |
+| `<then Pull.Output(4)>` | Written with `>>`: run `Pull.Output(4)` next |
+| `<n => Pull.Output(n)>` | Your own function, when it fits on one short line |
+| `<take>`, `<filter>`, `<count.go>` | A longer function, named after the method it is in |
+| `<take; map>` | Two continuations joined by a `Reassociate` step: `take` first, then `map` |
+| `<action>`, `<finalizer>` | An effect that has not run yet |
+| `<continue>`, `<handler>` | A function without a label |
+
+For example, this line reads as "`take` asks `filter`, which asks a source that
+emits 1 and then the rest of the list":
+
+```text
+FlatMap(Uncons(FlatMap(Uncons(FlatMap(Output(1), <then fromList(tl)>)), <filter>)), <take; map>)
+```
+
+Labels show code, not values: `<then tl.take(n - 1)>` doesn't say what `n` is.
+A small macro in [LabelledFunction.scala](src/main/scala/tracing/LabelledFunction.scala)
+saves them while compiling. A function stored in a `val` first, or passed to
+`Stream.flatMap`, has no label unless you add one:
+
+```scala
+import tracing.LabelledFunction
+
+stream.flatMap(LabelledFunction.labelled(n => Stream(n, n)))
+```
 
 ## Read the code in four stages
 

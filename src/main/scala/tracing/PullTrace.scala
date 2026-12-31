@@ -11,8 +11,10 @@ import java.util.IdentityHashMap
  *   - Indentation reflects nested interpreter calls (for example, `FlatMap` stepping its
  *     source, `Uncons` stepping an inner pull, or a parent scope closing child scopes).
  *   - Formatting via [[show]] only inspects already-constructed AST data and never invokes
- *     continuations (`<continue>`) or suspended effects (`<action>`), so tracing does not
- *     alter evaluation order or trigger extra side effects.
+ *     continuations or suspended effects (`<action>`), so tracing does not alter evaluation
+ *     order or trigger extra side effects.
+ *   - Continuations are printed as `<label>`, where the label is their source code or the
+ *     operator they belong to (see [[LabelledFunction]]), or `<continue>` when they have none.
  */
 final class PullTrace private (
   sink: Option[String => Unit],
@@ -22,8 +24,15 @@ final class PullTrace private (
   /** True when this trace has an active log sink (false for [[PullTrace.silent]]). */
   def isEnabled: Boolean = sink.isDefined
 
-  /** Emit one indented log line. The message is by-name so silent runs allocate nothing. */
-  def log(message: => String): Unit =
+  /**
+   * Emit one indented log line. This is inlined to `if isEnabled then emit(message)`, so silent
+   * runs neither build the message nor allocate a closure for it.
+   */
+  inline def log(inline message: String): Unit =
+    if isEnabled then emit(message)
+
+  /** Write a message that is already built. Use [[log]], which skips building it when silent. */
+  def emit(message: String): Unit =
     sink.foreach(write => write(indent + message))
 
   /** Return a child tracer indented two spaces deeper, sharing the same sink and scope IDs. */
@@ -84,14 +93,16 @@ object PullTrace:
         xs.map(x => render(x, depth - 1, scopeLabel)).mkString("Vector(", ", ", ")")
       case xs: Iterable[?] =>
         xs.map(x => render(x, depth - 1, scopeLabel)).mkString(xs.getClass.getSimpleName + "(", ", ", ")")
-      case _: Function1[?, ?] => "<continue>"
+      case function: Function1[?, ?] =>
+        s"<${LabelledFunction.describe(function, depth, otherwise = "continue")}>"
       case t: Throwable =>
         val msg = Option(t.getMessage).filter(_.nonEmpty).map(m => s": $m").getOrElse("")
         s"${t.getClass.getSimpleName}$msg"
       case p: Product if p.productPrefix == "Eval" =>
         "Eval(<action>)"
       case p: Product if p.productPrefix == "Handle" && p.productArity == 2 =>
-        s"Handle(${render(p.productElement(0), depth - 1, scopeLabel)}, <handler>)"
+        val handler = LabelledFunction.describe(p.productElement(1), depth, otherwise = "handler")
+        s"Handle(${render(p.productElement(0), depth - 1, scopeLabel)}, <$handler>)"
       case p: Product if p.productPrefix == "OpenScope" && p.productArity == 2 =>
         val src = render(p.productElement(0), depth - 1, scopeLabel)
         val fin = p.productElement(1) match

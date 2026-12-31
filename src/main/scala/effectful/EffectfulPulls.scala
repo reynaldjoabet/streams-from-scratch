@@ -2,7 +2,7 @@ package effectful
 
 import iomonad.{Monad}
 import monoids.Monoid
-import tracing.PullTrace
+import tracing.{LabelledFunction, PullTrace}
 import iomonad.IO
 import scala.compiletime._
 /**
@@ -80,7 +80,7 @@ object EffectfulPulls:
         case FlatMap(source, f) => source match
           // Right-associate nested FlatMaps before inspecting `s2`.
           case FlatMap(s2, g) =>
-            val next = s2.flatMap(x => g(x).flatMap(f))
+            val next = s2.flatMap(LabelledFunction.joined(g, f)(x => g(x).flatMap(f)))
             trace.log(s"Reassociate → ${trace.show(next)}")
             next.stepWith(trace)
           case other => other.stepWith(trace.nested).flatMap:
@@ -119,14 +119,14 @@ object EffectfulPulls:
     def toListWith[F2[x] >: F[x]: Monad, O2 >: O](trace: PullTrace): F2[List[O2]] =
       foldWith(trace)(List.empty[O2])((acc, o) => acc :+ o).map(_(1))
 
-    def flatMap[F2[x] >: F[x], O2 >: O, R2](f: R => Pull[F2, O2, R2]): Pull[F2, O2, R2] =
-      FlatMap(this, f)
+    inline def flatMap[F2[x] >: F[x], O2 >: O, R2](inline f: R => Pull[F2, O2, R2]): Pull[F2, O2, R2] =
+      FlatMap(this, LabelledFunction.labelled(f))
 
-    def >>[F2[x] >: F[x], O2 >: O, R2](next: => Pull[F2, O2, R2]): Pull[F2, O2, R2] =
-      flatMap(_ => next)
+    inline def >>[F2[x] >: F[x], O2 >: O, R2](inline next: Pull[F2, O2, R2]): Pull[F2, O2, R2] =
+      FlatMap(this, LabelledFunction.andThenRun(next))
 
     def map[R2](f: R => R2): Pull[F, O, R2] =
-      this.flatMap(r => Result(f(r)))
+      FlatMap(this, LabelledFunction.named("map")(r => Result(f(r))))
 
     def repeat: Pull[F, O, Nothing] =
       this >> repeat
@@ -220,6 +220,8 @@ object EffectfulPulls:
       extension [A](pa: Pull[F, O, A])
         def flatMap[B](f: A => Pull[F, O, B]): Pull[F, O, B] =
           pa.flatMap(f)
+        override def map[B](f: A => B): Pull[F, O, B] =
+          pa.map(f)
 
     extension [F[_], O](self: Pull[F, O, Unit])
       def flatMapOutput[O2](f: O => Pull[F, O2, Unit]): Pull[F, O2, Unit] =

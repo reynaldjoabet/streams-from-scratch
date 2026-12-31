@@ -2,7 +2,7 @@ package errorhandling
 
 import iomonad.{IO, Monad, MonadThrow}
 import monoids.Monoid
-import tracing.PullTrace
+import tracing.{LabelledFunction, PullTrace}
 import scala.util.{Success, Failure}
 
 /**
@@ -83,7 +83,7 @@ object ErrorHandling:
             // Right-associate nested handlers just like FlatMap: inner handler `g` gets first
             // shot; if `g(x)` itself fails, outer handler `f` catches that error.
             case Handle(s2, g) =>
-              val next = s2.handleErrorWith(x => g(x).handleErrorWith(y => f(y)))
+              val next = s2.handleErrorWith(LabelledFunction.joined(g, f)(x => g(x).handleErrorWith(f)))
               trace.log(s"Reassociate handler → ${trace.show(next)}")
               next.stepWith(trace)
             case other =>
@@ -103,7 +103,7 @@ object ErrorHandling:
         case FlatMap(source, f) =>
           source match
             case FlatMap(s2, g) =>
-              val next = s2.flatMap(x => g(x).flatMap(y => f(y)))
+              val next = s2.flatMap(LabelledFunction.joined(g, f)(x => g(x).flatMap(f)))
               trace.log(s"Reassociate → ${trace.show(next)}")
               next.stepWith(trace)
             case other => other.stepWith(trace.nested).flatMap:
@@ -147,14 +147,14 @@ object ErrorHandling:
     def toListWith[F2[x] >: F[x]: MonadThrow, O2 >: O](trace: PullTrace): F2[List[O2]] =
       foldWith(trace)(List.empty[O2])((acc, o) => acc :+ o).map(_(1))
 
-    def flatMap[F2[x] >: F[x], O2 >: O, R2](f: R => Pull[F2, O2, R2]): Pull[F2, O2, R2] =
-      FlatMap(this, f)
+    inline def flatMap[F2[x] >: F[x], O2 >: O, R2](inline f: R => Pull[F2, O2, R2]): Pull[F2, O2, R2] =
+      FlatMap(this, LabelledFunction.labelled(f))
 
-    def >>[F2[x] >: F[x], O2 >: O, R2](next: => Pull[F2, O2, R2]): Pull[F2, O2, R2] =
-      flatMap(_ => next)
+    inline def >>[F2[x] >: F[x], O2 >: O, R2](inline next: Pull[F2, O2, R2]): Pull[F2, O2, R2] =
+      FlatMap(this, LabelledFunction.andThenRun(next))
 
     def map[R2](f: R => R2): Pull[F, O, R2] =
-      this.flatMap(r => Result(f(r)))
+      FlatMap(this, LabelledFunction.named("map")(r => Result(f(r))))
 
     def repeat: Pull[F, O, Nothing] =
       this >> repeat
@@ -218,8 +218,10 @@ object ErrorHandling:
           val (s, out) = f(init, hd)
           Output(out) >> tl.mapAccumulate(s)(f)
 
-    def handleErrorWith[F2[x] >: F[x], O2 >: O, R2 >: R](handler: Throwable => Pull[F2, O2, R2]): Pull[F2, O2, R2] =
-      Pull.Handle(this, handler)
+    inline def handleErrorWith[F2[x] >: F[x], O2 >: O, R2 >: R](
+      inline handler: Throwable => Pull[F2, O2, R2]
+    ): Pull[F2, O2, R2] =
+      Handle(this, LabelledFunction.labelled(handler))
 
   object Pull:
 
@@ -251,6 +253,8 @@ object ErrorHandling:
       extension [A](pa: Pull[F, O, A])
         def flatMap[B](f: A => Pull[F, O, B]): Pull[F, O, B] =
           pa.flatMap(f)
+        override def map[B](f: A => B): Pull[F, O, B] =
+          pa.map(f)
 
     extension [F[_], O](self: Pull[F, O, Unit])
       def flatMapOutput[O2](f: O => Pull[F, O2, Unit]): Pull[F, O2, Unit] =
@@ -336,7 +340,12 @@ object ErrorHandling:
       def mapEval[O2](f: O => F[O2]): Stream[F, O2] =
         self.flatMapOutput(o => Stream.eval(f(o)))
 
-      def handleErrorWith(handler: Throwable => Stream[F, O]): Stream[F, O] =
+      /** Switch to `handler(error)` when this stream fails. Traces show the handler's code. */
+      inline def handleErrorWith(inline handler: Throwable => Stream[F, O]): Stream[F, O] =
+        Stream.handleWith(self)(LabelledFunction.labelled(handler))
+
+      /** [[handleErrorWith]] for a handler that is already labelled, or has no label. */
+      def handleWith(handler: Throwable => Stream[F, O]): Stream[F, O] =
         Pull.Handle(self, handler)
 
       def onComplete(that: => Stream[F, O]): Stream[F, O] =

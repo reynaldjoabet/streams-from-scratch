@@ -2,7 +2,7 @@ package simple
 
 import iomonad.{IO, Monad}
 import monoids.Monoid
-import tracing.PullTrace
+import tracing.{LabelledFunction, PullTrace}
 
 /**
  * Stage 1: Pure, demand-driven streams built on `Pull[O, R]`.
@@ -55,7 +55,7 @@ object SimplePulls:
           // Right-associate `(s2.flatMap(g)).flatMap(f)` into `s2.flatMap(x => g(x).flatMap(f))`
           // so the interpreter can inspect `s2` directly instead of recursing down left-nested FlatMaps.
           case FlatMap(s2, g) =>
-            val next = s2.flatMap(x => g(x).flatMap(f))
+            val next = s2.flatMap(LabelledFunction.joined(g, f)(x => g(x).flatMap(f)))
             trace.log(s"Reassociate → ${trace.show(next)}")
             next.stepWith(trace)
           case other => other.stepWith(trace.nested) match
@@ -93,19 +93,19 @@ object SimplePulls:
       foldWith(trace)(List.empty[O])((acc, o) => acc :+ o)(1)
 
     /** Sequence another pull after this one finishes, receiving this pull's final result `R`. */
-    def flatMap[O2 >: O, R2](f: R => Pull[O2, R2]): Pull[O2, R2] =
-      FlatMap(this, f)
+    inline def flatMap[O2 >: O, R2](inline f: R => Pull[O2, R2]): Pull[O2, R2] =
+      FlatMap(this, LabelledFunction.labelled(f))
 
     /**
      * Sequence `next` after this pull finishes, ignoring this pull's final result.
      * `next` is passed by name so infinite or recursive pulls stay lazy.
      */
-    def >>[O2 >: O, R2](next: => Pull[O2, R2]): Pull[O2, R2] =
-      flatMap(_ => next)
+    inline def >>[O2 >: O, R2](inline next: Pull[O2, R2]): Pull[O2, R2] =
+      FlatMap(this, LabelledFunction.andThenRun(next))
 
     /** Transform the terminal result `R` without touching emitted outputs `O`. */
     def map[R2](f: R => R2): Pull[O, R2] =
-      flatMap(r => Result(f(r)))
+      FlatMap(this, LabelledFunction.named("map")(r => Result(f(r))))
 
     /** Emit all outputs of this pull over and over forever. */
     def repeat: Pull[O, Nothing] =
@@ -260,6 +260,8 @@ object SimplePulls:
       extension [A](pa: Pull[O, A])
         def flatMap[B](f: A => Pull[O, B]): Pull[O, B] =
           pa.flatMap(f)
+        override def map[B](f: A => B): Pull[O, B] =
+          pa.map(f)
 
     extension [O](self: Pull[O, Unit])
       def flatMapOutput[O2](f: O => Pull[O2, Unit]): Pull[O2, Unit] =
