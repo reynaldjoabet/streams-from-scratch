@@ -82,25 +82,75 @@ sbt 'runMain TraceExample 6'    # resource scopes on take(1) and failure
 Each example is also a program of its own, so you can open one file, change it
 and run it with your editor's Run button or with sbt:
 
-| # | Run it alone | File |
+```sh
+sbt 'runMain examples.NestedResourcesTrace'
+```
+
+The number is the one in the file's comment. Within a stage, they go from simple to
+harder.
+
+**Stage 1 and 2: pure pulls and streams**
+
+| # | Program | What to look for |
 | --- | --- | --- |
-| 1 | `sbt 'runMain examples.ReassociationTrace'` | [ReassociationTrace.scala](src/main/scala/examples/ReassociationTrace.scala) |
-| 2 | `sbt 'runMain examples.FilterTakeTrace'` | [FilterTakeTrace.scala](src/main/scala/examples/FilterTakeTrace.scala) |
-| 3 | `sbt 'runMain examples.UnconsReadTrace'` | [UnconsReadTrace.scala](src/main/scala/examples/UnconsReadTrace.scala) |
-| 4 | `sbt 'runMain examples.InfiniteReadTrace'` | [InfiniteReadTrace.scala](src/main/scala/examples/InfiniteReadTrace.scala) |
-| 5 | `sbt 'runMain examples.ErrorRecoveryTrace'` | [ErrorRecoveryTrace.scala](src/main/scala/examples/ErrorRecoveryTrace.scala) |
-| 6a | `sbt 'runMain examples.ResourceEarlyStopTrace'` | [ResourceEarlyStopTrace.scala](src/main/scala/examples/ResourceEarlyStopTrace.scala) |
-| 6b | `sbt 'runMain examples.ResourceFailureTrace'` | [ResourceFailureTrace.scala](src/main/scala/examples/ResourceFailureTrace.scala) |
-| 7 | `sbt 'runMain examples.ReadLinesTrace'` | [ReadLinesTrace.scala](src/main/scala/examples/ReadLinesTrace.scala) |
-| 8 | `sbt 'runMain examples.ConversionTrace'` | [ConversionTrace.scala](src/main/scala/examples/ConversionTrace.scala) |
-| 9 | `sbt 'runMain examples.ConvertFileTrace'` | [ConvertFileTrace.scala](src/main/scala/examples/ConvertFileTrace.scala) |
-| 10 | `sbt 'runMain examples.ConvertAllTrace'` | [ConvertAllTrace.scala](src/main/scala/examples/ConvertAllTrace.scala) |
-| 11 | `sbt 'runMain examples.ConvertMultisinkTrace'` | [ConvertMultisinkTrace.scala](src/main/scala/examples/ConvertMultisinkTrace.scala) |
+| 1 | [ReassociationTrace](src/main/scala/examples/ReassociationTrace.scala) | Nested `flatMap`s are regrouped before a step |
+| 12 | [RightNestedTrace](src/main/scala/examples/RightNestedTrace.scala) | The same program grouped to the right needs no regrouping |
+| 13 | [MapTrace](src/main/scala/examples/MapTrace.scala) | `map` changes the result, `mapOutput` changes each output |
+| 2 | [FilterTakeTrace](src/main/scala/examples/FilterTakeTrace.scala) | `take` stops before 5 and 6 are asked for |
+| 14 | [StreamFlatMapTrace](src/main/scala/examples/StreamFlatMapTrace.scala) | One inner stream finishes before the next begins |
+| 15 | [TakeWhileTrace](src/main/scala/examples/TakeWhileTrace.scala) | The rest of the stream is returned as the result |
+| 16 | [DropWhileTrace](src/main/scala/examples/DropWhileTrace.scala) | Skips elements, then runs the rest |
+| 17 | [RunningTotalTrace](src/main/scala/examples/RunningTotalTrace.scala) | A state is carried from element to element |
+| 18 | [SlidingMeanTrace](src/main/scala/examples/SlidingMeanTrace.scala) | A window of two over an infinite source |
+| 19 | [UnfoldTrace](src/main/scala/examples/UnfoldTrace.scala) | A stream is built from a state |
+
+**Stage 2: effects**
+
+| # | Program | What to look for |
+| --- | --- | --- |
+| 3 | [UnconsReadTrace](src/main/scala/examples/UnconsReadTrace.scala) | Describing an effect and running it are two moments |
+| 4 | [InfiniteReadTrace](src/main/scala/examples/InfiniteReadTrace.scala) | An infinite source is read exactly twice |
+| 20 | [UnfoldEvalTrace](src/main/scala/examples/UnfoldEvalTrace.scala) | Pages are read one at a time until there are no more |
+| 21 | [MapEvalTrace](src/main/scala/examples/MapEvalTrace.scala) | Read 1, save 1, read 2, save 2 |
+
+**Stage 3: errors**
+
+| # | Program | What to look for |
+| --- | --- | --- |
+| 5 | [ErrorRecoveryTrace](src/main/scala/examples/ErrorRecoveryTrace.scala) | The handler stays on the tail and catches a later error |
+| 22 | [FailedActionTrace](src/main/scala/examples/FailedActionTrace.scala) | An effect throws and the handler takes over |
+| 23 | [UnhandledErrorTrace](src/main/scala/examples/UnhandledErrorTrace.scala) | Nobody handles the error, so the run fails |
+| 24 | [NestedHandlersTrace](src/main/scala/examples/NestedHandlersTrace.scala) | The outer handler gets the error of the inner handler |
+| 25 | [OnCompleteTrace](src/main/scala/examples/OnCompleteTrace.scala) | Cleanup runs after success and failure, not after an early stop |
+
+**Stage 4: resources**
+
+| # | Program | What to look for |
+| --- | --- | --- |
+| 6a | [ResourceEarlyStopTrace](src/main/scala/examples/ResourceEarlyStopTrace.scala) | `take(1)` closes the resource at once |
+| 6b | [ResourceFailureTrace](src/main/scala/examples/ResourceFailureTrace.scala) | A failure closes the resource |
+| 26 | [NestedResourcesTrace](src/main/scala/examples/NestedResourcesTrace.scala) | The inner resource is closed first |
+| 27 | [ConsecutiveResourcesTrace](src/main/scala/examples/ConsecutiveResourcesTrace.scala) | The first is closed before the second is opened |
+| 28 | [UnopenedResourceTrace](src/main/scala/examples/UnopenedResourceTrace.scala) | `take(0)` never opens the resource |
+| 29 | [FailedAcquireTrace](src/main/scala/examples/FailedAcquireTrace.scala) | A resource that failed to open is not closed |
+| 30 | [FailedReleaseTrace](src/main/scala/examples/FailedReleaseTrace.scala) | One failing close does not stop the others |
+| 31 | [RecoveredResourceTrace](src/main/scala/examples/RecoveredResourceTrace.scala) | What `.scope` changes when a handler recovers |
+
+**Stage 4: file programs**
+
+| # | Program | What to look for |
+| --- | --- | --- |
+| 7 | [ReadLinesTrace](src/main/scala/examples/ReadLinesTrace.scala) | One file is read line by line |
+| 8 | [ConversionTrace](src/main/scala/examples/ConversionTrace.scala) | The conversion pipe on its own, without files |
+| 9 | [ConvertFileTrace](src/main/scala/examples/ConvertFileTrace.scala) | A reader and a writer are open together |
+| 10 | [ConvertAllTrace](src/main/scala/examples/ConvertAllTrace.scala) | One writer for all input files |
+| 11 | [ConvertMultisinkTrace](src/main/scala/examples/ConvertMultisinkTrace.scala) | A new writer for each input file |
 
 Examples 7 to 11 trace the file programs in
-[Resources.scala](src/main/scala/resources/Resources.scala) and are not part of the
-`TraceExample` tour. The files they read and write stay in `target/trace-examples/`,
-so you can open them. Their traces are long. To follow only the resources, filter them:
+[Resources.scala](src/main/scala/resources/Resources.scala). The files they read and write stay in `target/trace-examples/`,
+so you can open them. Only examples 1 to 6 are part of the `TraceExample` tour.
+
+Some traces are long. To follow only the resources, filter them:
 
 ```sh
 sbt 'runMain examples.ConvertAllTrace' | grep -E 'Opened|Closed'
