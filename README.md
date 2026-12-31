@@ -103,6 +103,9 @@ harder.
 | 17 | [RunningTotalTrace](src/main/scala/examples/RunningTotalTrace.scala) | A state is carried from element to element |
 | 18 | [SlidingMeanTrace](src/main/scala/examples/SlidingMeanTrace.scala) | A window of two over an infinite source |
 | 19 | [UnfoldTrace](src/main/scala/examples/UnfoldTrace.scala) | A stream is built from a state |
+| 32 | [CountTallyTrace](src/main/scala/examples/CountTallyTrace.scala) | A starting value comes out before any input is asked for |
+| 33 | [PullTakeTrace](src/main/scala/examples/PullTakeTrace.scala) | The result says whether the limit or the end of the source came first |
+| 34 | [ExistsTrace](src/main/scala/examples/ExistsTrace.scala) | Read everything, or stop at the first match |
 
 **Stage 2: effects**
 
@@ -122,6 +125,7 @@ harder.
 | 23 | [UnhandledErrorTrace](src/main/scala/examples/UnhandledErrorTrace.scala) | Nobody handles the error, so the run fails |
 | 24 | [NestedHandlersTrace](src/main/scala/examples/NestedHandlersTrace.scala) | The outer handler gets the error of the inner handler |
 | 25 | [OnCompleteTrace](src/main/scala/examples/OnCompleteTrace.scala) | Cleanup runs after success and failure, not after an early stop |
+| 35 | [HandlerPositionTrace](src/main/scala/examples/HandlerPositionTrace.scala) | A handler only catches errors from the part before it |
 
 **Stage 4: resources**
 
@@ -135,6 +139,8 @@ harder.
 | 29 | [FailedAcquireTrace](src/main/scala/examples/FailedAcquireTrace.scala) | A resource that failed to open is not closed |
 | 30 | [FailedReleaseTrace](src/main/scala/examples/FailedReleaseTrace.scala) | One failing close does not stop the others |
 | 31 | [RecoveredResourceTrace](src/main/scala/examples/RecoveredResourceTrace.scala) | What `.scope` changes when a handler recovers |
+| 36 | [FailedWorkAndReleaseTrace](src/main/scala/examples/FailedWorkAndReleaseTrace.scala) | The error of the close hides the error of the work |
+| 37 | [LateFailureTrace](src/main/scala/examples/LateFailureTrace.scala) | Values that already came out are kept when a handler recovers |
 
 **Stage 4: file programs**
 
