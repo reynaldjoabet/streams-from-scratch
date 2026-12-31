@@ -255,7 +255,12 @@ object Resources:
           scope.findScope(scopeId)
             .map(_.map(_ -> true).getOrElse(scope -> false))
             .flatMap:
-              case (newScope, _) =>
+              case (newScope, isOpen) =>
+                // Close the scope named by `scopeId`, not the active `scope`: that one can belong
+                // to an outer resource which is still in use, such as the writer in `convertAll`.
+                // When `scopeId` is no longer open, there is nothing left to close.
+                val closeNewScope =
+                  if isOpen then newScope.closeWith(trace.nested) else F.unit(())
                 source.stepWith(newScope, trace.nested).attempt.flatMap:
                   case Success(Out(outScope, hd, tl)) =>
                     trace.log(s"WithScope(${trace.scopeLabel(scopeId)}) emitted ${trace.show(hd)} → keep scope open on tail")
@@ -265,11 +270,11 @@ object Resources:
                     scope.findScope(returnScopeId)
                       .map(_.getOrElse(outScope))
                       .flatMap: nextScope =>
-                        trace.log(s"WithScope(${trace.scopeLabel(scopeId)}) done → close ${trace.scopeLabel(scope.id)}, return to ${trace.scopeLabel(nextScope.id)}")
-                        scope.closeWith(trace.nested).as(Done(nextScope, r))
+                        trace.log(s"WithScope(${trace.scopeLabel(scopeId)}) done → close ${trace.scopeLabel(scopeId)}, return to ${trace.scopeLabel(nextScope.id)}")
+                        closeNewScope.as(Done(nextScope, r))
                   case Failure(t) =>
-                    trace.log(s"WithScope(${trace.scopeLabel(scopeId)}) failed (${trace.show(t)}) → close ${trace.scopeLabel(scope.id)} and rethrow")
-                    scope.closeWith(trace.nested).flatMap(_ => F.raiseError(t))
+                    trace.log(s"WithScope(${trace.scopeLabel(scopeId)}) failed (${trace.show(t)}) → close ${trace.scopeLabel(scopeId)} and rethrow")
+                    closeNewScope.flatMap(_ => F.raiseError(t))
 
     /**
      * Traverse all outputs inside a fresh root [[Scope]], guaranteeing that the root scope
