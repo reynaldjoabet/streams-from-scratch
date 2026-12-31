@@ -613,6 +613,79 @@ start of the loop. An explicit loop or trampoline can also implement that
 transition with bounded stack usage. The law establishes that the rewrite
 preserves meaning. The interpreter determines the stack cost.
 
+### A million binds before the first output
+
+Imagine building the same left-associated chain as in the counting
+exercise, starting at `Output(0)` and appending one million binds. Each
+continuation produces one more integer. Suppose we only want `take(1)`.
+
+| What we count | What happens before 0 reaches the consumer |
+| --- | --- |
+| Source depth | The initial `Output(0)` sits under 1,000,000 `FlatMap` nodes. |
+| Work | Each rewrite removes one source link. Reaching depth 1 takes 999,999 rewrites. |
+| Original continuations invoked | Zero. The rewrites build closures that remember the pending functions. |
+| Live JVM stack frames | The current recursive implementation can add a frame per rewrite. An iterative loop can reuse one frame. |
+
+These counts describe the algorithm assuming it reaches the first output.
+The current interpreter can exhaust the JVM stack first. The exact failure
+depth depends on the JVM and its stack settings.
+
+If the consumer asks for 1 as well, the first combined continuation
+calls `f1(())` and attaches the remaining work to `Output(1)`. That
+second request avoids repeating the initial 999,999 rewrites.
+
+### How can a million operations use constant stack space?
+
+Stack depth counts calls that are **live at the same time**. Imagine
+pausing just after the third rewrite. Read each column from the bottom up.
+
+```text
+Recursive stepWith                 Iterative alternative
+
+stepWith(tree after rewrite 3)
+stepWith(tree after rewrite 2)
+stepWith(tree after rewrite 1)
+stepWith(original tree)            step(current = tree after rewrite 3)
+foldWith                           foldWith
+```
+
+On the left, each invocation waits to return the answer from the next
+call. On the right, the loop replaces `current` and jumps back to its
+start. Both perform three rewrites. Only the left column grows taller.
+
+The distinction is visible in the two calls inside `stepWith`.
+
+- `next.stepWith(trace)` is in **tail position**. Its answer is already
+  the caller's answer, so a loop could replace that transition.
+- `other.stepWith(trace.nested) match ...` must return an observation
+  for the caller to inspect. The caller then resumes `f` or attaches it
+  to the tail. That call has work pending after it returns.
+
+The compiler checks the `@annotation.tailrec` guarantee on `foldWith`
+itself. In the bytecode for this build, `foldWith` calls `stepWith` and
+later uses `goto 0` to begin another iteration. The reassociation branch
+inside `stepWith` uses `invokevirtual` to call `stepWith` again. A single
+iteration of the outer loop can therefore contain many live inner calls.
+
+### Comparing the costs
+
+These bounds cover full consumption of the one-output-per-bind examples
+with tracing disabled, constant-time continuations and a fixed-size fold
+accumulator. They describe the work required if execution completes.
+
+| Strategy | Work before first output | Total work | Peak JVM stack |
+| --- | ---: | ---: | ---: |
+| Direct recursive descent through a left chain | O(n) | O(n²) | O(n) |
+| Current simple interpreter on a left chain | O(n) | O(n) | O(n) worst case |
+| Reassociation in an explicit loop | O(n) | O(n) | O(1) |
+| Iterative interpreter with a heap stack of continuations | O(n) | O(n) | O(1) |
+| Incremental producer such as `Pull.iterate` | O(1) | O(n) for n outputs | O(1) |
+
+The two iterative strategies are design alternatives. A prebuilt chain
+already occupies O(n) heap space. An explicit continuation stack can
+also hold O(n) references on the heap. The incremental producer below
+builds the next piece only when the consumer requests it.
+
 ## Infinitely many steps
 
 A finite left-associated chain needs a starting node. Trying to build
