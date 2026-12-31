@@ -439,6 +439,86 @@ Here `x` is the final result of `Output(1)`, which is `()`. The
 interpreter emits 1 first, then passes `()` to the continuation when
 the consumer requests the next step.
 
+### Why match a nested FlatMap before calling source.step?
+
+Calling `source.step` directly works for this example. To see the cost,
+follow the **tail** returned with the first output. Use the pure
+interpreter here so we can read each observation directly. The effectful
+version wraps the observation in `F`.
+
+Start with `FlatMap(FlatMap(Output(1), g), f)`, where `g` produces
+`Output(2)` and `f` produces `Output(3)`. In the hypothetical interpreter
+above, the outer call waits for the inner `FlatMap`, which waits for
+`Output(1)`. Now read the returns from the innermost call outward.
+
+| Call returning | Observation returned to its caller |
+| --- | --- |
+| `Output(1).step` | `Right((1, Pull.done))` |
+| Inner bind attaches `g` | `Right((1, Pull.done.flatMap(g)))` |
+| Outer bind attaches `f` | `Right((1, Pull.done.flatMap(g).flatMap(f)))` |
+
+Each caller forwards the same 1. Neither function has run yet.
+Since `Pull.done` is `Result(())`, compare the starting tree with the
+tail the consumer receives.
+
+```text
+Start   FlatMap(FlatMap(Output(1),  g), f)
+Tail    FlatMap(FlatMap(Result(()), g), f)
+```
+
+Both layers are still there. On the next request, the interpreter must
+descend through both again to discover that `Result(())` is ready to
+resume `g`. Then it can emit 2 and attach `f` to the new tail.
+
+Now try the actual rewrite. The pattern `FlatMap(FlatMap(s2, g), f)`
+gives the interpreter both functions and their order. It can save
+`x => g(x).flatMap(f)` as one continuation before stepping `s2`.
+Call that function `k` for a moment.
+
+```text
+Start after reassociation   FlatMap(Output(1),  k)
+Tail after emitting 1       FlatMap(Result(()), k)
+Next request                k(()) = g(()).flatMap(f)
+                                  = FlatMap(Output(2), f)
+```
+
+The consumer still receives 1, 2 and 3. The second request now reaches
+`Result(())` through one source link. Calling `k(())` builds the next
+bind and leaves `f` suspended until `Output(2)` finishes.
+
+**Why only this pattern?** The law needs two consecutive binds. If
+`source` is `Result(r)`, the interpreter already has the argument for
+`f`. If it is `Output(o)`, the interpreter can emit `o` and keep `f`
+on the tail. In the effectful version, `Eval` must obtain a result from
+an action and `Uncons` must obtain an observation. The `case other`
+branch steps these sources and uses their answer to decide what to do.
+
+### How much work does direct stepping repeat?
+
+For the six-bind example, each continuation emits exactly one value.
+Count only how often the hypothetical interpreter attaches a pending
+function to a tail as a `Right` observation travels back up the stack.
+
+| Output | Functions attached on the way back | Count |
+| --- | --- | ---: |
+| 1 | `f2`, `f3`, `f4`, `f5`, `f6`, `f7` | 6 |
+| 2 | `f3`, `f4`, `f5`, `f6`, `f7` | 5 |
+| 3 | `f4`, `f5`, `f6`, `f7` | 4 |
+| 4 | `f5`, `f6`, `f7` | 3 |
+| 5 | `f6`, `f7` | 2 |
+| 6 | `f7` | 1 |
+| 7 | none | 0 |
+
+That makes 21 attachments for seven outputs. With `n` binds the sum is
+`n(n + 1) / 2`, or O(n²) work for this family of chains. At 100,000
+binds that would mean 5,000,050,000 attachments if the stack held up.
+
+Reassociation spends five rewrites before the first output in this
+example. Each of the first six outputs then carries one pending function.
+That makes the work linear for this chain with tracing disabled. Stack
+usage depends separately on how the interpreter executes the rewrites,
+as the bytecode discussion below explains.
+
 ### Apply the same match to six binds
 
 For `left6`, the outer pattern binds `source = left5` and `f = f7`.
