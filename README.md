@@ -125,6 +125,9 @@ See [fs2.md](fs2.md) for how these local primitives map onto real FS2
 terminology. This is a teaching codebase with zero external dependencies (no FS2
 or Cats Effect) and no concurrency/cancellation protocol.
 
+Explore [flatMap associativity and stack safety](flatmap.md) with two to six
+nested binds, a trace exercise, and an infinite producer.
+
 ## Experiment
 
 * Open any `.worksheet.sc` file in Metals/VS Code to evaluate expressions live.

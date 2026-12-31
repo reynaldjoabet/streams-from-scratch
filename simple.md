@@ -107,6 +107,9 @@ Read this trace in four short phases:
 > `stepWith(PullTrace.console)`. The `Reassociate` line disappears while the
 > outputs and sum remain identical.
 
+Explore [flatMap associativity and stack safety](flatmap.md) with two to six
+nested binds, a trace exercise, and an infinite producer.
+
 ## Which value does `flatMap` receive?
 
 It is easy to confuse operations on a pull's **result `R`** with operations on
